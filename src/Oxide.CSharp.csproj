@@ -21,7 +21,7 @@
   <ItemGroup>
     <PackageReference Include="Oxide.Common" Version="2.0.58-develop" />
     <PackageReference Include="Oxide.Core" Version="2.0.4161-develop" />
-    <PackageReference Include="Oxide.Publicize" Version="1.0.0" />
+    <PackageReference Include="Oxide.Publicize" Version="2.0.1-develop" />
     <PackageReference Include="Oxide.Compiler.Manifest" Version="2.0.45-develop" PrivateAssets="all" />
     <PackageReference Include="Oxide.References" Version="2.0.3818-develop">
       <PrivateAssets>contentfiles;analyzers;build</PrivateAssets>
@@ -30,6 +30,7 @@
   </ItemGroup>
   <ItemGroup>
     <AssemblyMetadata Include="CompilerVersion" Value="$(OxideCompilerVersion)" />
+    <AssemblyMetadata Include="CompilerFolder" Value="$(OxideCompilerFolder)" />
     <AssemblyMetadata Include="CompilerWinFile" Value="$(OxideCompilerWinFile)" />
     <AssemblyMetadata Include="CompilerWinSha256" Value="$(OxideCompilerWinSha256)" />
     <AssemblyMetadata Include="CompilerLinuxFile" Value="$(OxideCompilerLinuxFile)" />

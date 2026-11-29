@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+#if NET
+using System.Runtime.Loader;
+#endif
 using System.Threading;
 using Oxide.Core;
 using Oxide.Core.CSharp;
@@ -74,7 +77,12 @@ namespace Oxide.Plugins
                     return;
                 }
 
+#if NET
+                LoadedAssembly = AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(assembly),
+                    symbols == null ? null : new MemoryStream(symbols));
+#else
                 LoadedAssembly = Assembly.Load(assembly, symbols);
+#endif
                 isLoaded = true;
 
                 foreach (Action<bool> loadingCallbacks in loadCallbacks)

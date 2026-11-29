@@ -354,6 +354,6 @@ namespace Oxide.Plugins
             });
         }
 
-        public void OnShutdown() => _compiler.Stop(true, "framework shutting down");
+        public void OnShutdown() => _compiler.Shutdown();
     }
 }

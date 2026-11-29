@@ -6,8 +6,10 @@ using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Oxide.CompilerServices;
 using Oxide.Core;
 using Oxide.Core.Logging;
+using Oxide.CSharp;
 using Oxide.CSharp.Common;
 using Oxide.CSharp.CompilerStream;
 using Oxide.Logging;
@@ -112,35 +114,7 @@ namespace Oxide.Plugins
                     referencedPlugins.Clear();
                     references.Clear();
 
-                    // Include references made by the CSharpPlugins project
-                    foreach (string filename in CSharpPluginLoader.PluginReferences)
-                    {
-                        bool added = true;
-                        string fileNameExe = $"{filename}.exe";
-                        string fileNameDll = $"{filename}.dll";
-                        //Interface.Oxide.RootLogger.WriteDebug(LogType.Info, Logging.LogEvent.Compile, "CSharp", $"Adding default reference: {filename}");
-                        if (File.Exists(Path.Combine(Interface.Oxide.ExtensionDirectory, fileNameDll)))
-                        {
-                            references[fileNameDll] = CompilerFile.CachedReadFile(Interface.Oxide.ExtensionDirectory, fileNameDll);
-                        }
-                        else if (File.Exists(Path.Combine(Interface.Oxide.ExtensionDirectory, fileNameExe)))
-                        {
-                            references[fileNameExe] = CompilerFile.CachedReadFile(Interface.Oxide.ExtensionDirectory, fileNameExe);
-                        }
-                        else if (File.Exists(Path.Combine(Interface.Oxide.RootDirectory, fileNameExe)))
-                        {
-                            references[fileNameExe] = CompilerFile.CachedReadFile(Interface.Oxide.RootDirectory, fileNameExe);
-                        }
-                        else
-                        {
-                            added = false;
-                        }
-
-                        if (!added)
-                        {
-                            Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to add default reference: {filename} - Not found!");
-                        }
-                    }
+                    AddDefaultReferences();
 
                     Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Preparing compilation");
 
@@ -215,6 +189,72 @@ namespace Oxide.Plugins
                     Interface.Oxide.LogException("Exception while resolving plugin references", ex);
                 }
             });
+        }
+
+        // On CoreCLR the runtime's framework assemblies are referenced too and win over same-named copies in the game folder
+        private void AddDefaultReferences()
+        {
+            bool isCoreClr = RuntimeReferences.IsCoreClr;
+            List<string> gameFiles = new List<string>();
+
+            foreach (string filename in CSharpPluginLoader.PluginReferences)
+            {
+                string? path = FindDefaultReference(filename);
+                if (path == null)
+                {
+                    if (!isCoreClr || !File.Exists(Path.Combine(RuntimeReferences.RuntimeDirectory, $"{filename}.dll")))
+                    {
+                        Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to add default reference: {filename} - Not found!");
+                    }
+
+                    continue;
+                }
+
+                if (isCoreClr)
+                {
+                    gameFiles.Add(path);
+                }
+                else
+                {
+                    references[Path.GetFileName(path)] = ReferenceFileCache.Read(path, true);
+                }
+            }
+
+            if (!isCoreClr)
+            {
+                return;
+            }
+
+            string runtimeDirectory = RuntimeReferences.RuntimeDirectory;
+            foreach (string path in RuntimeReferences.GetFrameworkReferencePaths(runtimeDirectory, gameFiles))
+            {
+                // Framework assemblies are sent as they are, game folder files are publicized as before
+                bool isFramework = string.Equals(Path.GetDirectoryName(path), runtimeDirectory, StringComparison.OrdinalIgnoreCase);
+                references[Path.GetFileName(path)] = ReferenceFileCache.Read(path, !isFramework);
+            }
+        }
+
+        private static string? FindDefaultReference(string filename)
+        {
+            string fileNameDll = Path.Combine(Interface.Oxide.ExtensionDirectory, $"{filename}.dll");
+            if (File.Exists(fileNameDll))
+            {
+                return fileNameDll;
+            }
+
+            string fileNameExe = Path.Combine(Interface.Oxide.ExtensionDirectory, $"{filename}.exe");
+            if (File.Exists(fileNameExe))
+            {
+                return fileNameExe;
+            }
+
+            string rootExe = Path.Combine(Interface.Oxide.RootDirectory, $"{filename}.exe");
+            if (File.Exists(rootExe))
+            {
+                return rootExe;
+            }
+
+            return null;
         }
 
         private void PreparseScript(CompilablePlugin plugin)
@@ -380,7 +420,7 @@ namespace Oxide.Plugins
                 referencedPlugins.Add(plugin.Name);
                 if (!references.ContainsKey(compiledDependency.Name))
                 {
-                    references[compiledDependency.Name] = new CompilerFile(compiledDependency.Name, compiledDependency.RawAssembly);
+                    references[compiledDependency.Name] = CompilerFile.FromBytes(compiledDependency.Name, compiledDependency.RawAssembly);
                 }
             }
             else
@@ -393,6 +433,13 @@ namespace Oxide.Plugins
         private void AddReference(CompilablePlugin plugin, string assemblyNameString)
         {
             string path = Path.Combine(Interface.Oxide.ExtensionDirectory, $"{assemblyNameString}.dll");
+            if (RuntimeReferences.IsCoreClr && references.ContainsKey($"{assemblyNameString}.dll"))
+            {
+                // Already referenced from the runtime directory, which wins over the game folder
+                plugin.References.Add(assemblyNameString);
+                return;
+            }
+
             if (!File.Exists(path))
             {
                 if (assemblyNameString.StartsWith("Oxide."))
@@ -433,6 +480,12 @@ namespace Oxide.Plugins
 
                 string referenceString = $"{reference.Name}.dll";
                 string referencePath = Path.Combine(Interface.Oxide.ExtensionDirectory, referenceString);
+                if (RuntimeReferences.IsCoreClr && references.ContainsKey(referenceString))
+                {
+                    AddReference(plugin, reference.Name, referenceString);
+                    continue;
+                }
+
                 if (!File.Exists(referencePath))
                 {
                     Interface.Oxide.LogWarning($"Reference {reference.Name}.dll from {assemblyName}.dll not found");
@@ -450,7 +503,7 @@ namespace Oxide.Plugins
                 Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
                     $"{reference} has been added as a reference");
 
-                references[referenceString] = CompilerFile.CachedReadFile(Interface.Oxide.ExtensionDirectory, referenceString);
+                references[referenceString] = ReferenceFileCache.Read(Interface.Oxide.ExtensionDirectory, referenceString);
             }
 
             plugin.References.Add(reference);

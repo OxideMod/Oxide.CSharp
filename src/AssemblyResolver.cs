@@ -8,18 +8,28 @@ namespace Oxide.CSharp;
 internal class AssemblyResolver : IAssemblyResolver
 {
     private readonly DefaultAssemblyResolver _resolver;
-    private readonly AssemblyDefinition _mscorlib;
+
+    // Only under Mono/.NET Framework, where System.Private.CoreLib is redirected to the game's mscorlib
+    private readonly AssemblyDefinition? _mscorlib;
 
     public AssemblyResolver()
     {
         _resolver = new DefaultAssemblyResolver();
         _resolver.AddSearchDirectory(Interface.Oxide.ExtensionDirectory);
-        _mscorlib = AssemblyDefinition.ReadAssembly(Constants.MscorlibPath);
+
+        if (RuntimeReferences.IsCoreClr)
+        {
+            _resolver.AddSearchDirectory(RuntimeReferences.RuntimeDirectory);
+        }
+        else
+        {
+            _mscorlib = AssemblyDefinition.ReadAssembly(Constants.MscorlibPath);
+        }
     }
 
     public AssemblyDefinition Resolve(AssemblyNameReference assemblyNameReference)
     {
-        if (assemblyNameReference.Name != "System.Private.CoreLib")
+        if (_mscorlib == null || assemblyNameReference.Name != "System.Private.CoreLib")
         {
             return _resolver.Resolve(assemblyNameReference);
         }
@@ -33,7 +43,7 @@ internal class AssemblyResolver : IAssemblyResolver
 
     public AssemblyDefinition Resolve(AssemblyNameReference assemblyNameReference, ReaderParameters readerParameters)
     {
-        if (assemblyNameReference.Name != "System.Private.CoreLib")
+        if (_mscorlib == null || assemblyNameReference.Name != "System.Private.CoreLib")
         {
             return _resolver.Resolve(assemblyNameReference, readerParameters);
         }
@@ -48,6 +58,6 @@ internal class AssemblyResolver : IAssemblyResolver
     public void Dispose()
     {
         _resolver.Dispose();
-        _mscorlib.Dispose();
+        _mscorlib?.Dispose();
     }
 }
