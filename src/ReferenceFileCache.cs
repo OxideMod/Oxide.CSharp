@@ -8,9 +8,8 @@ using Oxide.Publicize;
 using Oxide.Core.Logging;
 #endif
 
-namespace Oxide.CSharp.CompilerStream
+namespace Oxide.CSharp
 {
-    // Reference files keyed by full path. A file is read again only when its last write time changes.
     internal static class ReferenceFileCache
     {
         private sealed class Entry
@@ -25,12 +24,6 @@ namespace Oxide.CSharp.CompilerStream
         // A file that fails to publicize is read (and fails) again every cycle, so it is only logged once
         private static readonly HashSet<string> ReportedPublicizeFailures = new HashSet<string>(StringComparer.InvariantCultureIgnoreCase);
 
-        public static CompilerFile? Read(string directory, string fileName)
-        {
-            return Read(Path.Combine(directory, fileName), true);
-        }
-
-        // The file is only publicized when publicizing is also enabled in the compiler config
         public static CompilerFile? Read(string fullPath, bool publicize)
         {
             bool exists = File.Exists(fullPath);
@@ -42,15 +35,16 @@ namespace Oxide.CSharp.CompilerStream
 
             lock (Files)
             {
-                if (Files.TryGetValue(fullPath, out Entry? cached) && (!exists || cached.LastWriteTimeUtc == lastWriteTimeUtc))
+                if (!exists)
+                {
+                    Files.Remove(fullPath);
+                    return null;
+                }
+
+                if (Files.TryGetValue(fullPath, out Entry? cached) && cached.LastWriteTimeUtc == lastWriteTimeUtc)
                 {
                     return cached.File;
                 }
-            }
-
-            if (!exists)
-            {
-                return null;
             }
 
             byte[]? data = File.ReadAllBytes(fullPath);
@@ -82,7 +76,6 @@ namespace Oxide.CSharp.CompilerStream
             return entry.File;
         }
 
-        // Publicized files stay cached, the rest is dropped. Returns the removed paths.
         public static List<string> RemoveExpired()
         {
             List<string> removed = new List<string>();
@@ -125,7 +118,6 @@ namespace Oxide.CSharp.CompilerStream
             }
         }
 
-        // Folders the publicizer resolves the reference's own dependencies from
         private static string[] GetSearchDirectories(string? referenceDirectory)
         {
             HashSet<string> directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

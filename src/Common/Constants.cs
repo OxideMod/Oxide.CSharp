@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Text;
 using System.Text.RegularExpressions;
 using Oxide.Core;
 
@@ -27,13 +26,10 @@ namespace Oxide.CSharp.Common
             new Regex(@"^\s*using\s+(Oxide\.(?:Core|Ext|Game)\.(?:[^\.]+))[^;]*;.*$",
                 RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        internal static readonly Regex PluginNameRegex = new Regex(@"Oxide\\.[\\w]+\\.([\\w]+)",
-            RegexOptions.Compiled);
-
         internal static readonly Regex PluginReferenceRegex = new Regex(@"^(Oxide\.(?:Ext|Game)\.(.+))$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        internal static readonly Regex IncludeRegex = new Regex(@"\\include\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        internal static readonly Regex IncludeRegex = new Regex(@"[\\/]include\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         internal static readonly Regex SymbolEscapeRegex = new Regex(@"[^\w\d]", RegexOptions.Compiled);
 

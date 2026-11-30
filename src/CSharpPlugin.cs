@@ -342,13 +342,6 @@ namespace Oxide.Plugins
                 }
             }
 
-            /*var compilable_plugin = CSharpPluginLoader.GetCompilablePlugin(Interface.Oxide.PluginDirectory, Name);
-            if (compilable_plugin != null && compilable_plugin.CompiledAssembly != null)
-            {
-                System.IO.File.WriteAllBytes(Interface.Oxide.PluginDirectory + "\\" + Name + ".dump", compilable_plugin.CompiledAssembly.PatchedAssembly);
-                Interface.Oxide.LogWarning($"The raw assembly has been dumped to Plugins/{Name}.dump");
-            }*/
-
             try
             {
                 OnCallHook("Loaded", null);

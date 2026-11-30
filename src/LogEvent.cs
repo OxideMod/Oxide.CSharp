@@ -1,18 +1,9 @@
 namespace Oxide.Logging
 {
-    /// <summary>
-    /// A log event, used to help identify certain logs messages
-    /// </summary>
     public struct LogEvent
     {
-        /// <summary>
-        /// The event Id
-        /// </summary>
         public int Id { get; }
 
-        /// <summary>
-        /// The event name
-        /// </summary>
         public string Name { get; }
 
         internal LogEvent(int id, string name)

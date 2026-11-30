@@ -10,7 +10,6 @@ namespace Oxide.Plugins
 {
     public class CompilableFile
     {
-        private static Core.Libraries.Timer timer = Interface.Oxide.GetLibrary<Core.Libraries.Timer>();
         private static object compileLock = new object();
 
         public CSharpExtension Extension;
@@ -35,9 +34,9 @@ namespace Oxide.Plugins
         protected Action<bool> CompileCallback;
         protected float CompilationQueuedAt;
 
-        private Core.Libraries.Timer.TimerInstance timeoutTimer;
+        private bool isCompiling;
 
-        public byte[]? ScriptSource => ScriptEncoding.GetBytes(ScriptLines.JoinValues(Environment.NewLine));
+        public byte[] ScriptSource => ScriptEncoding.GetBytes(ScriptLines.JoinValues(Environment.NewLine));
 
         public CompilableFile(CSharpExtension extension, CSharpPluginLoader loader, string directory, string name)
         {
@@ -59,7 +58,6 @@ namespace Oxide.Plugins
                 {
                     float ago = Interface.Oxide.Now - CompilationQueuedAt;
                     Interface.Oxide.LogDebug($"Plugin compilation is already queued: {ScriptName} ({ago:0.000} ago)");
-                    //RemoteLogger.Debug($"Plugin compilation is already queued: {ScriptName} ({ago:0.000} ago)");
                     return;
                 }
                 OnLoadingStarted();
@@ -67,7 +65,6 @@ namespace Oxide.Plugins
                 {
                     if (CompiledAssembly.IsLoading || !CompiledAssembly.IsBatch || CompiledAssembly.CompilablePlugins.All(pl => pl.IsLoading))
                     {
-                        //Interface.Oxide.LogDebug("Plugin is already compiled: {0}", Name);
                         callback(true);
                         return;
                     }
@@ -81,26 +78,19 @@ namespace Oxide.Plugins
 
         internal virtual void OnCompilationStarted()
         {
-            //Interface.Oxide.LogDebug("Compiling plugin: {0}", Name);
             LastCompiledAt = LastModifiedAt;
-            timeoutTimer?.Destroy();
-            timeoutTimer = null;
-            Interface.Oxide.NextTick(() =>
-            {
-                timeoutTimer?.Destroy();
-                timeoutTimer = timer.Once(Math.Max(30, Loader.LoadingPlugins.Count * 3), OnCompilationTimeout);
-            });
+            isCompiling = true;
         }
 
         internal void OnCompilationSucceeded(CompiledAssembly compiledAssembly)
         {
-            if (timeoutTimer == null)
+            if (!isCompiling)
             {
                 Interface.Oxide.LogWarning($"Ignored unexpected plugin compilation: {Name}");
                 return;
             }
-            timeoutTimer?.Destroy();
-            timeoutTimer = null;
+
+            isCompiling = false;
             IsCompilationNeeded = false;
             CompilationQueuedAt = 0f;
             CompiledAssembly = compiledAssembly;
@@ -109,24 +99,17 @@ namespace Oxide.Plugins
 
         internal void OnCompilationFailed()
         {
-            if (timeoutTimer == null)
+            if (!isCompiling)
             {
                 Interface.Oxide.LogWarning($"Ignored unexpected plugin compilation failure: {Name}");
                 return;
             }
-            timeoutTimer?.Destroy();
-            timeoutTimer = null;
+
+            isCompiling = false;
             CompilationQueuedAt = 0f;
             LastCompiledAt = default(DateTime);
             CompileCallback?.Invoke(false);
             IsCompilationNeeded = false;
-        }
-
-        internal void OnCompilationTimeout()
-        {
-            Interface.Oxide.LogError("Timed out waiting for plugin to be compiled: " + Name);
-            CompilerErrors.Add("Timed out waiting for compilation");
-            OnCompilationFailed();
         }
 
         internal bool HasBeenModified()

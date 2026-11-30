@@ -9,7 +9,6 @@ using Oxide.Core.Plugins;
 using Oxide.CSharp;
 using Oxide.CSharp.Common;
 using Oxide.Logging;
-using Oxide.Pooling;
 
 namespace Oxide.Plugins
 {
@@ -33,7 +32,7 @@ namespace Oxide.Plugins
         {
             Instance = this;
             CSharpPluginLoader.extension = extension;
-            _compiler = new CompilerService(extension);
+            _compiler = new CompilerService();
         }
 
         public static CompilablePlugin GetCompilablePlugin(string directory, string name)
@@ -61,51 +60,23 @@ namespace Oxide.Plugins
                 }
 
                 Assembly assembly = extension.GetType().Assembly;
-                string assemblyName = assembly.GetName().Name;
+                PluginReferences.Add(assembly.GetName().Name);
 
-                if (AssemblyBlacklist.Contains(assemblyName))
+                foreach (AssemblyName reference in assembly.GetReferencedAssemblies())
                 {
-                    continue;
-                }
-
-                PluginReferences.Add(assemblyName);
-
-                AssemblyName[] referencedAssemblies = assembly.GetReferencedAssemblies();
-                int referencedAssemblyCount = referencedAssemblies.Length;
-                for (int i = 0; i < referencedAssemblyCount; i++)
-                {
-                    AssemblyName reference = referencedAssemblies[i];
-                    if (reference == null)
+                    if (!AssemblyBlacklist.Contains(reference.Name))
                     {
-                        continue;
+                        PluginReferences.Add(reference.Name);
                     }
-
-                    PluginReferences.Add(reference.Name);
                 }
             }
         }
 
         public override IEnumerable<string> ScanDirectory(string directory)
         {
-            bool installed = _compiler.Installed;
-            if (!installed)
-            {
-                yield break;
-            }
-
-            IEnumerable<string> enumerable = base.ScanDirectory(directory);
-            foreach (string file in enumerable)
-            {
-                yield return file;
-            }
+            return _compiler.Installed ? base.ScanDirectory(directory) : Enumerable.Empty<string>();
         }
 
-        /// <summary>
-        /// Attempt to asynchronously compile and load plugin
-        /// </summary>
-        /// <param name="directory"></param>
-        /// <param name="name"></param>
-        /// <returns></returns>
         public override Plugin Load(string directory, string name)
         {
             CompilablePlugin compilablePlugin = GetCompilablePlugin(directory, name);
@@ -128,11 +99,6 @@ namespace Oxide.Plugins
             return null;
         }
 
-        /// <summary>
-        /// Attempt to asynchronously compile plugin and only reload if successful
-        /// </summary>
-        /// <param name="directory"></param>
-        /// <param name="name"></param>
         public override void Reload(string directory, string name)
         {
             if (Constants.IncludeRegex.Match(directory).Success)
@@ -163,10 +129,6 @@ namespace Oxide.Plugins
             Load(compilablePlugin);
         }
 
-        /// <summary>
-        /// Called when the plugin manager is unloading a plugin that was loaded by this plugin loader
-        /// </summary>
-        /// <param name="pluginBase"></param>
         public override void Unloading(Plugin pluginBase)
         {
             CSharpPlugin plugin = pluginBase as CSharpPlugin;
@@ -238,15 +200,10 @@ namespace Oxide.Plugins
             });
         }
 
-        /// <summary>
-        /// Called when a CompilablePlugin wants to be compiled
-        /// </summary>
-        /// <param name="plugin"></param>
         public void CompilationRequested(CompilablePlugin plugin)
         {
             if (Compilation.Current != null)
             {
-                //Interface.Oxide.LogDebug("Adding plugin to outstanding compilation: {0}", plugin.Name);
                 Compilation.Current.Add(plugin);
                 return;
             }
@@ -255,19 +212,9 @@ namespace Oxide.Plugins
             {
                 Interface.Oxide.NextTick(() =>
                 {
-                    List<CompilablePlugin> compilablePlugins = PoolFactory<List<CompilablePlugin>>.Shared.Take();
-                    try
-                    {
-                        compilablePlugins.AddRange(_compilationQueue);
-                        _compilationQueue.Clear();
-
-                        CompileAssembly(compilablePlugins);
-                    }
-                    finally
-                    {
-                        compilablePlugins.Clear();
-                        PoolFactory<List<CompilablePlugin>>.Shared.Return(compilablePlugins);
-                    }
+                    List<CompilablePlugin> compilablePlugins = new List<CompilablePlugin>(_compilationQueue);
+                    _compilationQueue.Clear();
+                    CompileAssembly(compilablePlugins);
                 });
             }
 
@@ -306,50 +253,27 @@ namespace Oxide.Plugins
         {
             _compiler.Compile(plugins, compilation =>
             {
-                if (compilation.compiledAssembly == null)
+                List<string> compiledPlugins = new List<string>();
+                foreach (CompilablePlugin plugin in compilation.plugins)
                 {
-                    foreach (CompilablePlugin plugin in compilation.plugins)
+                    if (compilation.compiledAssembly == null || plugin.CompilerErrors.Count > 0)
                     {
                         plugin.OnCompilationFailed();
                         string errors = plugin.CompilerErrors.JoinValues(Environment.NewLine);
                         GetPluginErrors(plugin.Name).Add($"Failed to compile:{Environment.NewLine}{errors}");
                         Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}:{Environment.NewLine}{errors}");
+                        continue;
                     }
 
-                    return;
+                    Interface.Oxide.UnloadPlugin(plugin.Name);
+                    plugin.OnCompilationSucceeded(compilation.compiledAssembly);
+                    compiledPlugins.Add(plugin.Name);
                 }
 
-                if (compilation.plugins.Count == 0)
+                if (compiledPlugins.Count > 0)
                 {
-                    return;
-                }
-
-                List<string> compiledPlugins = PoolFactory<List<string>>.Shared.Take();
-                try
-                {
-                    foreach (CompilablePlugin plugin in compilation.plugins)
-                    {
-                        if (plugin.CompilerErrors.Count > 0)
-                        {
-                            plugin.OnCompilationFailed();
-                            string errors = plugin.CompilerErrors.JoinValues(Environment.NewLine);
-                            GetPluginErrors(plugin.Name).Add($"Failed to compile:{Environment.NewLine}{errors}");
-                            Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}:{Environment.NewLine}{errors}");
-                            continue;
-                        }
-
-                        Interface.Oxide.UnloadPlugin(plugin.Name);
-                        plugin.OnCompilationSucceeded(compilation.compiledAssembly);
-                        compiledPlugins.Add(plugin.Name);
-                    }
-
                     string verb = compiledPlugins.Count > 1 ? "were" : "was";
                     Interface.Oxide.LogInfo($"{compiledPlugins.JoinValues(", ")} {verb} compiled successfully in {Math.Round(compilation.duration * 1000f)}ms");
-                }
-                finally
-                {
-                    compiledPlugins.Clear();
-                    PoolFactory<List<string>>.Shared.Return(compiledPlugins);
                 }
             });
         }

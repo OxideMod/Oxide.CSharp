@@ -6,8 +6,6 @@ namespace Oxide.Plugins
 {
     public class CompilablePlugin : CompilableFile
     {
-        private static object compileLock = new object();
-
         public CompiledAssembly LastGoodAssembly;
         public bool IsLoading;
 
@@ -24,7 +22,6 @@ namespace Oxide.Plugins
             if (CompiledAssembly == null)
             {
                 Interface.Oxide.LogError("Load called before a compiled assembly exists: {0}", Name);
-                //RemoteLogger.Error($"Load called before a compiled assembly exists: {Name}");
                 return;
             }
 
@@ -32,12 +29,6 @@ namespace Oxide.Plugins
 
             CompiledAssembly.LoadAssembly(loaded =>
             {
-                if (!loaded)
-                {
-                    callback?.Invoke(null);
-                    return;
-                }
-
                 if (CompilerErrors.Count > 0)
                 {
                     InitFailed($"Unable to load {ScriptName}. {CompilerErrors.JoinValues(Environment.NewLine)}");
@@ -81,7 +72,6 @@ namespace Oxide.Plugins
 
                 if (plugin == null)
                 {
-                    //RemoteLogger.Error($"Plugin assembly failed to load: {ScriptName}");
                     InitFailed($"Plugin assembly failed to load: {ScriptName}");
                     return;
                 }

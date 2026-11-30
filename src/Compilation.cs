@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Oxide.CompilerServices;
@@ -11,9 +10,7 @@ using Oxide.Core;
 using Oxide.Core.Logging;
 using Oxide.CSharp;
 using Oxide.CSharp.Common;
-using Oxide.CSharp.CompilerStream;
 using Oxide.Logging;
-using Oxide.Pooling;
 using References::Mono.Cecil;
 
 namespace Oxide.Plugins
@@ -22,7 +19,6 @@ namespace Oxide.Plugins
     {
         public static Compilation? Current;
 
-        internal int id;
         internal string name;
         internal Action<Compilation> callback;
         internal ConcurrentHashSet<CompilablePlugin> queuedPlugins;
@@ -30,15 +26,16 @@ namespace Oxide.Plugins
         internal float startedAt;
         internal float endedAt;
         internal Hash<string, CompilerFile> references = new Hash<string, CompilerFile>();
-        internal HashSet<string> referencedPlugins = new HashSet<string>();
         internal CompiledAssembly compiledAssembly;
         internal float duration => endedAt - startedAt;
 
         private string[] extensionNames;
 
-        internal Compilation(int id, Action<Compilation> callback, List<CompilablePlugin> plugins)
+        // Plugins that passed preparation so far, only touched by the preparation thread.
+        private readonly List<CompilablePlugin> preparedPlugins = new List<CompilablePlugin>();
+
+        internal Compilation(Action<Compilation> callback, List<CompilablePlugin> plugins)
         {
-            this.id = id;
             this.callback = callback;
             queuedPlugins = new ConcurrentHashSet<CompilablePlugin>(plugins);
 
@@ -65,7 +62,7 @@ namespace Oxide.Plugins
             endedAt = Interface.Oxide.Now;
             if (plugins.Count > 0 && rawAssembly != null)
             {
-                compiledAssembly = new CompiledAssembly(name, plugins.ToArray(), rawAssembly, duration, symbols);
+                compiledAssembly = new CompiledAssembly(name, plugins.ToArray(), rawAssembly, symbols);
             }
 
             Interface.Oxide.NextTick(() => callback(this));
@@ -96,11 +93,6 @@ namespace Oxide.Plugins
 
         internal bool IncludesRequiredPlugin(string name)
         {
-            if (referencedPlugins.Contains(name))
-            {
-                return true;
-            }
-
             CompilablePlugin compilablePlugin = plugins.SingleOrDefault(pl => pl.Name == name);
             return compilablePlugin is { CompilerErrors.Count: 0 };
         }
@@ -111,74 +103,48 @@ namespace Oxide.Plugins
             {
                 try
                 {
-                    referencedPlugins.Clear();
                     references.Clear();
 
                     AddDefaultReferences();
 
-                    Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Preparing compilation");
-
-                    List<CompilablePlugin> pluginsToAdd = PoolFactory<List<CompilablePlugin>>.Shared.Take();
-                    try
+                    while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
                     {
+                        Current ??= this;
 
-                        while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
+                        if (!CacheScriptLines(plugin))
                         {
-                            Current ??= this;
-
-                            if (!CacheScriptLines(plugin) || plugin.ScriptLines.Length < 1)
-                            {
-                                plugin.References.Clear();
-                                plugin.IncludePaths.Clear();
-                                plugin.Requires.Clear();
-                                Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Script file is empty: {plugin.Name}");
-                                RemovePlugin(plugin);
-                            }
-
-                            if (!pluginsToAdd.Contains(plugin))
-                            {
-                                pluginsToAdd.Add(plugin);
-
-                                PreparseScript(plugin);
-
-                                ResolveReferences(plugin);
-                            }
-                            else
-                            {
-                                Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Plugin is already part of the compilation: {plugin.Name}");
-                            }
-
-                            CacheModifiedScripts();
-
-                            // We don't want the main thread to be able to add more plugins which could be missed
-                            if (queuedPlugins.Count == 0 && Current == this)
-                            {
-                                Current = null;
-                            }
+                            ClearScriptInfo(plugin);
+                        }
+                        else if (plugin.ScriptLines.Length < 1)
+                        {
+                            ClearScriptInfo(plugin);
+                            Interface.Oxide.LogError($"Plugin file is empty: {plugin.ScriptName}.cs");
+                            plugin.CompilerErrors.Add("Plugin file is empty");
+                            RemovePlugin(plugin);
+                        }
+                        else if (!preparedPlugins.Contains(plugin))
+                        {
+                            preparedPlugins.Add(plugin);
+                            PreparseScript(plugin);
+                            ResolveReferences(plugin);
                         }
 
-                        pluginsToAdd.Sort((x, y) => string.Compare(x.Name, y.Name, StringComparison.Ordinal));
+                        CacheModifiedScripts();
 
-                        int pluginCount = pluginsToAdd.Count;
-                        for (int i = 0; i < pluginCount; i++)
+                        // We don't want the main thread to be able to add more plugins which could be missed
+                        if (queuedPlugins.Count == 0 && Current == this)
                         {
-                            CompilablePlugin plugin = pluginsToAdd[i];
-                            if (!plugins.Add(plugin))
-                            {
-                                Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp",
-                                    $"Failed to add plugin to compilation: {plugin.Name}");
-                                continue;
-                            }
-
-                            Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
-                                $"Added plugin to compilation: {plugin.Name}");
+                            Current = null;
                         }
                     }
-                    finally
+
+                    preparedPlugins.Sort((x, y) => string.Compare(x.Name, y.Name, StringComparison.Ordinal));
+                    foreach (CompilablePlugin plugin in preparedPlugins)
                     {
-                        pluginsToAdd.Clear();
-                        PoolFactory<List<CompilablePlugin>>.Shared.Return(pluginsToAdd);
+                        plugins.Add(plugin);
                     }
+
+                    preparedPlugins.Clear();
 
                     Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Done preparing compilation: {plugins.Select(p => p.Name).ToSentence()}");
 
@@ -186,9 +152,44 @@ namespace Oxide.Plugins
                 }
                 catch (Exception ex)
                 {
-                    Interface.Oxide.LogException("Exception while resolving plugin references", ex);
+                    Interface.Oxide.LogException("Exception while preparing plugin compilation", ex);
+                    Abort($"Failed to prepare the compilation: {ex.Message}");
                 }
             });
+        }
+
+        private static void ClearScriptInfo(CompilablePlugin plugin)
+        {
+            plugin.References.Clear();
+            plugin.IncludePaths.Clear();
+            plugin.Requires.Clear();
+        }
+
+        private void Abort(string error)
+        {
+            foreach (CompilablePlugin plugin in preparedPlugins)
+            {
+                plugins.Add(plugin);
+            }
+
+            preparedPlugins.Clear();
+
+            while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
+            {
+                plugins.Add(plugin);
+            }
+
+            if (Current == this)
+            {
+                Current = null;
+            }
+
+            foreach (CompilablePlugin plugin in plugins)
+            {
+                plugin.CompilerErrors.Add(error);
+            }
+
+            Completed();
         }
 
         // On CoreCLR the runtime's framework assemblies are referenced too and win over same-named copies in the game folder
@@ -204,7 +205,7 @@ namespace Oxide.Plugins
                 {
                     if (!isCoreClr || !File.Exists(Path.Combine(RuntimeReferences.RuntimeDirectory, $"{filename}.dll")))
                     {
-                        Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to add default reference: {filename} - Not found!");
+                        Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp", $"Default reference {filename} was not found");
                     }
 
                     continue;
@@ -322,7 +323,6 @@ namespace Oxide.Plugins
                         return;
                     }
 
-                    //Interface.Oxide.LogDebug(plugin.Name + " plugin requires dependency: " + dependency_name);
                     CompilablePlugin dependencyPlugin = CSharpPluginLoader.GetCompilablePlugin(plugin.Directory, dependencyName);
                     AddDependency(dependencyPlugin);
                     continue;
@@ -350,17 +350,7 @@ namespace Oxide.Plugins
                 match = Constants.ImplicitReferenceTextRegex.Match(line);
                 if (match.Success)
                 {
-                    string result = match.Groups[1].Value;
-                    string newResult = Constants.PluginNameRegex.Replace(result, "Oxide.$1");
-                    if (!string.IsNullOrEmpty(newResult) && File.Exists(Path.Combine(Interface.Oxide.ExtensionDirectory, $"{newResult}.dll")))
-                    {
-                        AddReference(plugin, newResult);
-                    }
-                    else
-                    {
-                        AddReference(plugin, result);
-                    }
-
+                    AddReference(plugin, match.Groups[1].Value);
                     continue;
                 }
 
@@ -413,21 +403,7 @@ namespace Oxide.Plugins
                 return;
             }
 
-            CompiledAssembly compiledDependency = plugin.CompiledAssembly;
-            if (compiledDependency != null && !compiledDependency.IsOutdated())
-            {
-                // The dependency already has a compiled assembly which is up to date
-                referencedPlugins.Add(plugin.Name);
-                if (!references.ContainsKey(compiledDependency.Name))
-                {
-                    references[compiledDependency.Name] = CompilerFile.FromBytes(compiledDependency.Name, compiledDependency.RawAssembly);
-                }
-            }
-            else
-            {
-                // The dependency needs to be compiled
-                Add(plugin);
-            }
+            Add(plugin);
         }
 
         private void AddReference(CompilablePlugin plugin, string assemblyNameString)
@@ -503,7 +479,7 @@ namespace Oxide.Plugins
                 Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
                     $"{reference} has been added as a reference");
 
-                references[referenceString] = ReferenceFileCache.Read(Interface.Oxide.ExtensionDirectory, referenceString);
+                references[referenceString] = ReferenceFileCache.Read(Path.Combine(Interface.Oxide.ExtensionDirectory, referenceString), true);
             }
 
             plugin.References.Add(reference);
@@ -511,7 +487,8 @@ namespace Oxide.Plugins
 
         private bool CacheScriptLines(CompilablePlugin plugin)
         {
-            bool waitingForAccess = false;
+            const int maxAttempts = 600;
+            int attempts = 0;
             while (true)
             {
                 try
@@ -531,37 +508,36 @@ namespace Oxide.Plugins
                     }
 
                     using StreamReader streamReader = File.OpenText(plugin.ScriptPath);
-                    List<string> lines = PoolFactory<List<string>>.Shared.Take();
-                    try
+                    List<string> lines = new List<string>();
+                    while (!streamReader.EndOfStream)
                     {
-                        while (!streamReader.EndOfStream)
-                        {
-                            lines.Add(streamReader.ReadLine());
-                        }
-
-                        plugin.ScriptLines = lines.ToArray();
-                        plugin.ScriptEncoding = streamReader.CurrentEncoding;
-
-                        plugin.LastCachedScriptAt = plugin.LastModifiedAt;
-                        if (plugins.Remove(plugin))
-                        {
-                            queuedPlugins.Add(plugin);
-                        }
+                        lines.Add(streamReader.ReadLine());
                     }
-                    finally
+
+                    plugin.ScriptLines = lines.ToArray();
+                    plugin.ScriptEncoding = streamReader.CurrentEncoding;
+                    plugin.LastCachedScriptAt = plugin.LastModifiedAt;
+
+                    if (preparedPlugins.Remove(plugin))
                     {
-                        lines.Clear();
-                        PoolFactory<List<string>>.Shared.Return(lines);
+                        queuedPlugins.Add(plugin);
                     }
 
                     return true;
                 }
                 catch (IOException)
                 {
-                    if (!waitingForAccess)
+                    attempts++;
+                    if (attempts == 1)
                     {
-                        waitingForAccess = true;
                         Interface.Oxide.LogWarning("Waiting for another application to stop using script: {0}", plugin.Name);
+                    }
+                    else if (attempts >= maxAttempts)
+                    {
+                        Interface.Oxide.LogError("Script is still in use by another application: {0}", plugin.Name);
+                        plugin.CompilerErrors.Add("Plugin file is in use by another application");
+                        RemovePlugin(plugin);
+                        return false;
                     }
 
                     Thread.Sleep(50);
@@ -572,7 +548,7 @@ namespace Oxide.Plugins
         private void CacheModifiedScripts()
         {
             CompilablePlugin[] modifiedPlugins =
-                plugins.Where(plugin => plugin.ScriptLines == null || plugin.HasBeenModified() ||
+                preparedPlugins.Where(plugin => plugin.ScriptLines == null || plugin.HasBeenModified() ||
                                     plugin.LastCachedScriptAt != plugin.LastModifiedAt).ToArray();
 
             if (modifiedPlugins.Length < 1)
@@ -599,24 +575,8 @@ namespace Oxide.Plugins
             }
 
             queuedPlugins.Remove(plugin);
-            plugins.Remove(plugin);
+            preparedPlugins.Remove(plugin);
             plugin.OnCompilationFailed();
-
-            // Remove plugins which are required by this plugin if they are only being compiled for this requirement
-            CompilablePlugin[] requiredPlugins = plugins.Where(pl =>
-                !pl.IsCompilationNeeded && plugin.Requires.Contains(pl.Name)).ToArray();
-
-            int requiredPluginCount = requiredPlugins.Length;
-            for (int i = 0; i < requiredPluginCount; i++)
-            {
-                CompilablePlugin requiredPlugin = requiredPlugins[i];
-                if (plugins.Any(pl => pl.Requires.Contains(requiredPlugin.Name)))
-                {
-                    continue;
-                }
-
-                RemovePlugin(requiredPlugin);
-            }
         }
     }
 }

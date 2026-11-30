@@ -9,10 +9,7 @@ using System.Threading.Tasks;
 using Oxide.CompilerServices;
 using Oxide.Core;
 using Oxide.Core.Extensions;
-using Oxide.Core.Logging;
 using Oxide.CSharp.Common;
-using Oxide.CSharp.CompilerStream;
-using Oxide.Logging;
 using Oxide.Plugins;
 
 namespace Oxide.CSharp
@@ -24,14 +21,13 @@ namespace Oxide.CSharp
         private readonly CompilerHost _host;
         private Core.Libraries.Timer.TimerInstance _idleTimer;
         private string[] _preprocessor = new string[0];
-        private int _lastId;
 
         public bool Installed
         {
             get { return _binary.Exists; }
         }
 
-        public CompilerService(Extension extension)
+        public CompilerService()
         {
             string filePath = Path.Combine(Interface.Oxide.RootDirectory, "Oxide.Compiler");
             string remoteFile;
@@ -75,24 +71,22 @@ namespace Oxide.CSharp
             _host.SessionEnded += OnSessionEnded;
         }
 
-        internal bool Precheck()
+        internal void Precheck()
         {
             _preprocessor = BuildPreprocessor();
 
             // Plugins are only scanned when the compiler is installed, so a missing one is fetched right away.
             // An existing one is verified when the compiler starts, off the main thread
-            if (_binary.Exists)
+            if (!_binary.Exists)
             {
-                return true;
+                _binary.Prepare(false);
             }
-
-            return _binary.Prepare(false);
         }
 
         internal void Compile(List<CompilablePlugin> plugins, Action<Compilation> callback)
         {
             ResetIdleTimer();
-            Compilation compilation = new Compilation(_lastId++, callback, plugins);
+            Compilation compilation = new Compilation(callback, plugins);
             compilation.Prepare(() => Send(compilation));
         }
 
@@ -117,12 +111,6 @@ namespace Oxide.CSharp
             compilation.Started();
 
             CompilerData data = BuildCompilerData(compilation);
-            if (data == null)
-            {
-                Interface.Oxide.LogError("Compilation job contained no valid plugins");
-                compilation.Completed();
-                return;
-            }
 
             int timeoutSeconds = Math.Max(60, compilation.plugins.Count * 5);
             CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
@@ -142,15 +130,6 @@ namespace Oxide.CSharp
 
             foreach (CompilablePlugin plugin in compilation.plugins)
             {
-                string name = Path.GetFileName(plugin.ScriptPath ?? plugin.ScriptName);
-                byte[] scriptSource = plugin.ScriptSource;
-                if (scriptSource == null || scriptSource.Length == 0)
-                {
-                    plugin.CompilerErrors.Add("No data contained in .cs file");
-                    Log(LogType.Error, $"Ignoring plugin {name}, file is empty");
-                    continue;
-                }
-
                 foreach (string include in plugin.IncludePaths)
                 {
                     if (!includedFiles.Add(include))
@@ -169,18 +148,12 @@ namespace Oxide.CSharp
                     sourceFiles.Add(CompilerFile.FromBytes(Path.GetFileName(include), includeSource));
                 }
 
-                Log(LogType.Info, $"Adding plugin {name} to compilation project");
-                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath ?? plugin.ScriptName, scriptSource));
-            }
-
-            if (sourceFiles.Count == 0)
-            {
-                return null;
+                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath, plugin.ScriptSource));
             }
 
             CompilerData data = new CompilerData();
             data.SourceFiles = sourceFiles.ToArray();
-            data.ReferenceFiles = compilation.references.Values.Where(file => file != null).ToArray();
+            data.ReferenceFiles = compilation.references.Values.ToArray();
             data.Preprocessor = _preprocessor;
             data.Debug = Debugger.IsAttached;
             return data;
@@ -206,8 +179,6 @@ namespace Oxide.CSharp
 
         private void ApplyResult(Compilation compilation, CompilationResult result)
         {
-            compilation.endedAt = Interface.Oxide.Now;
-            Log(LogType.Info, $"Compiler returned data for compilation {compilation.name} (Took: {Math.Round(compilation.duration * 1000f)}ms) | Errors: {result.Errors.Length}");
 
             foreach (CompilerError error in result.Errors)
             {
@@ -263,39 +234,26 @@ namespace Oxide.CSharp
 
         private void OnSessionEnded(CompilerSessionEnded ended)
         {
-            switch (ended.Reason)
+            if (ended.Reason == CompilerSessionEndReason.Stopped)
             {
-                case CompilerSessionEndReason.Stopped:
-                    Interface.Oxide.LogInfo("Compiler shutdown completed");
-                    break;
-                case CompilerSessionEndReason.StartFailed:
-                    LogStartFailure(ended.Exception);
-                    break;
-                case CompilerSessionEndReason.Outdated:
-                    Interface.Oxide.LogError($"[CSharp] The compiler speaks another protocol version (exit code {ended.ExitCode}), it is verified again before the next start");
-                    break;
-                case CompilerSessionEndReason.CorruptFrame:
-                    Interface.Oxide.LogError($"[CSharp] The compiler connection was corrupted (exit code {ended.ExitCode})");
-                    break;
-                default:
-                    LogCrash(ended.ExitCode);
-                    break;
+                Interface.Oxide.LogInfo("Compiler shutdown completed");
+            }
+            else if (ended.Reason == CompilerSessionEndReason.StartFailed && ended.Exception != null)
+            {
+                LogStartFailure(ended.Exception);
+            }
+            else
+            {
+                Interface.Oxide.LogError($"[CSharp] {ended.Message}");
             }
 
-            foreach (string key in ReferenceFileCache.RemoveExpired())
-            {
-                Log(LogType.Info, $"Removing cached dependency {Path.GetFileName(key)}");
-            }
+            ReferenceFileCache.RemoveExpired();
         }
 
-        private void LogStartFailure(Exception exception)
+        private static void LogStartFailure(Exception exception)
         {
             Interface.Oxide.LogException("Exception while starting compiler", exception);
-            if (_binary.FilePath.Contains("'"))
-            {
-                Interface.Oxide.LogError("Server directory path contains an apostrophe, compiler will not work until path is renamed");
-            }
-            else if (Environment.OSVersion.Platform == PlatformID.Unix)
+            if (Environment.OSVersion.Platform == PlatformID.Unix)
             {
                 Interface.Oxide.LogError("Compiler may not be set as executable; chmod +x or 0744/0755 required");
             }
@@ -304,22 +262,6 @@ namespace Oxide.CSharp
             if (win32Exception != null)
             {
                 Interface.Oxide.LogError($"Win32 NativeErrorCode: {win32Exception.NativeErrorCode} ErrorCode: {win32Exception.ErrorCode}");
-            }
-        }
-
-        private static void LogCrash(int? exitCode)
-        {
-            Interface.Oxide.LogError($"[CSharp] The compiler was closed unexpectedly (exit code {exitCode})");
-
-            string envPath = Environment.GetEnvironmentVariable("PATH");
-            string libraryPath = Path.Combine(Interface.Oxide.ExtensionDirectory, ".dotnet");
-            if (string.IsNullOrEmpty(envPath) || !envPath.Contains(libraryPath))
-            {
-                Log(LogType.Warning, $"PATH does not contain path to compiler dependencies: {libraryPath}");
-            }
-            else
-            {
-                Log(LogType.Warning, "User running server may not have the proper permissions or install is missing files");
             }
         }
 
@@ -420,11 +362,6 @@ namespace Oxide.CSharp
         private static string EscapeSymbolName(string name)
         {
             return Constants.SymbolEscapeRegex.Replace(name, "_");
-        }
-
-        private static void Log(LogType type, string message)
-        {
-            Interface.Oxide.RootLogger.WriteDebug(type, LogEvent.Compile, "CSharp", message, null);
         }
     }
 }

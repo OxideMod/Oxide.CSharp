@@ -8,9 +8,6 @@ using Oxide.Core.Plugins.Watchers;
 
 namespace Oxide.Plugins
 {
-    /// <summary>
-    /// The extension class that represents this extension
-    /// </summary>
     public class CSharpExtension : Extension
     {
         internal static Assembly Assembly = Assembly.GetExecutingAssembly();
@@ -18,35 +15,18 @@ namespace Oxide.Plugins
         internal static VersionNumber AssemblyVersion = new VersionNumber(AssemblyName.Version.Major, AssemblyName.Version.Minor, AssemblyName.Version.Build);
         internal static string AssemblyAuthors = ((AssemblyCompanyAttribute)Attribute.GetCustomAttribute(Assembly, typeof(AssemblyCompanyAttribute), false)).Company;
 
-        /// <summary>
-        /// Gets whether this extension is a core extension
-        /// </summary>
         public override bool IsCoreExtension => true;
 
-        /// <summary>
-        /// Gets the name of this extension
-        /// </summary>
         public override string Name => "CSharp";
 
-        /// <summary>
-        /// Gets the author of this extension
-        /// </summary>
         public override string Author => AssemblyAuthors;
 
-        /// <summary>
-        /// Gets the version of this extension
-        /// </summary>
         public override VersionNumber Version => AssemblyVersion;
 
         public FSWatcher Watcher { get; private set; }
 
-        // The .cs plugin loader
         private CSharpPluginLoader loader;
 
-        /// <summary>
-        /// Initializes a new instance of the CSharpExtension class
-        /// </summary>
-        /// <param name="manager"></param>
         public CSharpExtension(ExtensionManager manager) : base(manager)
         {
             if (Environment.OSVersion.Platform == PlatformID.Unix)
@@ -61,33 +41,20 @@ namespace Oxide.Plugins
             }
         }
 
-        /// <summary>
-        /// Loads this extension
-        /// </summary>
         public override void Load()
         {
-            // Register our loader
             loader = new CSharpPluginLoader(this);
             Manager.RegisterPluginLoader(loader);
 
-            // Register engine frame callback
             Interface.Oxide.OnFrame(OnFrame);
         }
 
-        /// <summary>
-        /// Loads plugin watchers used by this extension
-        /// </summary>
-        /// <param name="pluginDirectory"></param>
         public override void LoadPluginWatchers(string pluginDirectory)
         {
-            // Register the watcher
             Watcher = new FSWatcher(pluginDirectory, "*.cs");
             Manager.RegisterPluginChangeWatcher(Watcher);
         }
 
-        /// <summary>
-        /// Called when all other extensions have been loaded
-        /// </summary>
         public override void OnModLoad() => loader.OnModLoaded();
 
         public override void OnShutdown()
@@ -96,9 +63,6 @@ namespace Oxide.Plugins
             loader.OnShutdown();
         }
 
-        /// <summary>
-        /// Called by engine every server frame
-        /// </summary>
         private void OnFrame(float delta)
         {
             object[] args = new object[] { delta };

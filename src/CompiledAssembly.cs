@@ -24,12 +24,10 @@ namespace Oxide.Plugins
         public CompilablePlugin[] CompilablePlugins;
         public string[] PluginNames;
         public string Name;
-        public DateTime CompiledAt;
         public byte[] RawAssembly;
         public byte[] Symbols;
         public byte[] PatchedAssembly;
         public byte[] PatchedSymbols;
-        public float Duration;
         public Assembly LoadedAssembly;
         public bool IsLoading;
         public bool IsBatch => CompilablePlugins.Length > 1;
@@ -38,12 +36,11 @@ namespace Oxide.Plugins
         private bool isPatching;
         private bool isLoaded;
 
-        public CompiledAssembly(string name, CompilablePlugin[] plugins, byte[] rawAssembly, float duration, byte[] symbols)
+        public CompiledAssembly(string name, CompilablePlugin[] plugins, byte[] rawAssembly, byte[] symbols)
         {
             Name = name;
             CompilablePlugins = plugins;
             RawAssembly = rawAssembly;
-            Duration = duration;
             PluginNames = CompilablePlugins.Select(pl => pl.Name).ToArray();
             Symbols = symbols;
         }
@@ -65,18 +62,6 @@ namespace Oxide.Plugins
 
             ValidateAssembly((assembly, symbols) =>
             {
-                if (assembly == null)
-                {
-                    foreach (Action<bool> loadingCallbacks in loadCallbacks)
-                    {
-                        loadingCallbacks(true);
-                    }
-
-                    loadCallbacks.Clear();
-                    IsLoading = false;
-                    return;
-                }
-
 #if NET
                 LoadedAssembly = AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(assembly),
                     symbols == null ? null : new MemoryStream(symbols));
@@ -96,16 +81,8 @@ namespace Oxide.Plugins
             });
         }
 
-        // TODO: Clean this up
         private void ValidateAssembly(Action<byte[], byte[]> callback)
         {
-            if (isPatching)
-            {
-                Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp",
-                    $"Already patching plugin assembly: {PluginNames.ToSentence()} (ignoring)");
-                return;
-            }
-
             isPatching = true;
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -167,9 +144,6 @@ namespace Oxide.Plugins
 
                             if (constructor != null)
                             {
-                                Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp",
-                                    $"User defined constructors are not supported. Please remove the constructor from {typeDefinition.Name}.cs"); // Should be allowed
-
                                 CompilablePlugin? plugin =
                                     CompilablePlugins.SingleOrDefault(p => p.Name == typeDefinition.Name);
                                 plugin?.CompilerErrors.Add("Primary constructor in main class must be public");
@@ -183,7 +157,7 @@ namespace Oxide.Plugins
                         }
                         catch (Exception exception)
                         {
-                            Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to patch type at index {i}", exception);
+                            Interface.Oxide.LogException($"Failed to patch {assemblyDefinition.MainModule.Types[i].Name} for direct hook calls", exception);
                         }
                     }
 
@@ -211,15 +185,12 @@ namespace Oxide.Plugins
                     Interface.Oxide.NextTick(() =>
                     {
                         isPatching = false;
-                        Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp",
-                            $"Failed to patch DirectCallHook method on plugins {PluginNames.ToSentence()}, performance may be degraded.", exception);
+                        Interface.Oxide.LogException($"Failed to patch direct hook calls on {PluginNames.ToSentence()}, hooks are called through reflection", exception);
 
                         callback(RawAssembly, Symbols);
                     });
                 }
             });
         }
-
-        public bool IsOutdated() => CompilablePlugins.Any(pl => pl.GetLastModificationTime() != CompiledAt);
     }
 }
