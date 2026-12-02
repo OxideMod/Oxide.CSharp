@@ -1,30 +1,53 @@
-﻿extern alias References;
-
+extern alias References;
 using Oxide.Core;
+using Oxide.CSharp.Common;
 using References::Mono.Cecil;
-using System.IO;
 
-namespace Oxide.CSharp
+namespace Oxide.CSharp;
+
+internal class AssemblyResolver : IAssemblyResolver
 {
-    internal class AssemblyResolver : DefaultAssemblyResolver
+    private readonly DefaultAssemblyResolver _resolver;
+    private readonly AssemblyDefinition _mscorlib;
+
+    public AssemblyResolver()
     {
-        internal readonly AssemblyDefinition mscorlib;
+        _resolver = new DefaultAssemblyResolver();
+        _resolver.AddSearchDirectory(Interface.Oxide.ExtensionDirectory);
+        _mscorlib = AssemblyDefinition.ReadAssembly(Constants.MscorlibPath);
+    }
 
-        public AssemblyResolver() : base()
+    public AssemblyDefinition Resolve(AssemblyNameReference assemblyNameReference)
+    {
+        if (assemblyNameReference.Name != "System.Private.CoreLib")
         {
-            AddSearchDirectory(Interface.Oxide.ExtensionDirectory);
-            mscorlib = AssemblyDefinition.ReadAssembly(Path.Combine(Interface.Oxide.ExtensionDirectory, "mscorlib.dll"));
+            return _resolver.Resolve(assemblyNameReference);
         }
 
-        public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
-        {
-            if (name.Name == "System.Private.CoreLib")
-            {
-                Interface.Oxide.RootLogger.WriteDebug(Core.Logging.LogType.Warning, new Logging.LogEvent(50, "Resolve"), "Resolver", "Redirecting reference to System.Private.CoreLib to mscorlib");
-                return mscorlib;
-            }
+        Interface.Oxide.RootLogger.WriteDebug(Core.Logging.LogType.Warning,
+            new Logging.LogEvent(50, "Resolve"), "Resolver",
+            "Redirecting reference to System.Private.CoreLib to mscorlib");
 
-            return base.Resolve(name, parameters);
+        return _mscorlib;
+    }
+
+    public AssemblyDefinition Resolve(AssemblyNameReference assemblyNameReference, ReaderParameters readerParameters)
+    {
+        if (assemblyNameReference.Name != "System.Private.CoreLib")
+        {
+            return _resolver.Resolve(assemblyNameReference, readerParameters);
         }
+
+        Interface.Oxide.RootLogger.WriteDebug(Core.Logging.LogType.Warning,
+            new Logging.LogEvent(50, "Resolve"), "Resolver",
+            "Redirecting reference to System.Private.CoreLib to mscorlib");
+
+        return _mscorlib;
+    }
+
+    public void Dispose()
+    {
+        _resolver.Dispose();
+        _mscorlib.Dispose();
     }
 }

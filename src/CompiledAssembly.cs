@@ -1,17 +1,18 @@
 extern alias References;
-
-using Oxide.Core;
-using Oxide.Core.CSharp;
-using Oxide.Core.Logging;
-using Oxide.CSharp;
-using Oxide.Logging;
-using References::Mono.Cecil;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
+using Oxide.Core;
+using Oxide.Core.CSharp;
+using Oxide.Core.Logging;
+using Oxide.CSharp;
+using Oxide.CSharp.Common;
+using Oxide.Logging;
+using References::Mono.Cecil;
+using References::Mono.Cecil.Cil;
 
 namespace Oxide.Plugins
 {
@@ -24,6 +25,7 @@ namespace Oxide.Plugins
         public byte[] RawAssembly;
         public byte[] Symbols;
         public byte[] PatchedAssembly;
+        public byte[] PatchedSymbols;
         public float Duration;
         public Assembly LoadedAssembly;
         public bool IsLoading;
@@ -58,13 +60,13 @@ namespace Oxide.Plugins
                 return;
             }
 
-            ValidateAssembly(rawAssembly =>
+            ValidateAssembly((assembly, symbols) =>
             {
-                if (rawAssembly == null)
+                if (assembly == null)
                 {
-                    foreach (Action<bool> cb in loadCallbacks)
+                    foreach (Action<bool> loadingCallbacks in loadCallbacks)
                     {
-                        cb(true);
+                        loadingCallbacks(true);
                     }
 
                     loadCallbacks.Clear();
@@ -72,12 +74,12 @@ namespace Oxide.Plugins
                     return;
                 }
 
-                LoadedAssembly = Assembly.Load(rawAssembly);
+                LoadedAssembly = Assembly.Load(assembly, symbols);
                 isLoaded = true;
 
-                foreach (Action<bool> cb in loadCallbacks)
+                foreach (Action<bool> loadingCallbacks in loadCallbacks)
                 {
-                    cb(true);
+                    loadingCallbacks(true);
                 }
 
                 loadCallbacks.Clear();
@@ -86,11 +88,13 @@ namespace Oxide.Plugins
             });
         }
 
-        private void ValidateAssembly(Action<byte[]> callback)
+        // TODO: Clean this up
+        private void ValidateAssembly(Action<byte[], byte[]> callback)
         {
             if (isPatching)
             {
-                Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp", $"Already patching plugin assembly: {PluginNames.ToSentence()} (ignoring)");
+                Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp",
+                    $"Already patching plugin assembly: {PluginNames.ToSentence()} (ignoring)");
                 return;
             }
 
@@ -99,82 +103,110 @@ namespace Oxide.Plugins
             {
                 try
                 {
-                    AssemblyDefinition definition = null;
-                    ReaderParameters readerParameters = new ReaderParameters() { AssemblyResolver = new AssemblyResolver() };
-                    using (MemoryStream stream = new MemoryStream(RawAssembly))
+                    using AssemblyResolver assemblyResolver = new();
+                    ReaderParameters readerParameters = new()
                     {
-                        definition = AssemblyDefinition.ReadAssembly(stream, readerParameters);
-                    }
+                        AssemblyResolver = assemblyResolver,
+                        ReadSymbols = true,
+                        SymbolReaderProvider = new PortablePdbReaderProvider()
+                    };
+
+                    using AssemblyDefinition baseAssembly = AssemblyDefinition.ReadAssembly(Constants.CSharpPath,
+                        new ReaderParameters
+                        {
+                            AssemblyResolver = assemblyResolver,
+                            ReadSymbols = false,
+                        });
+
+                    using MemoryStream assemblyStream = new(RawAssembly);
+                    using MemoryStream symbolStream = new(Symbols);
+                    readerParameters.SymbolStream = symbolStream;
+
+                    using AssemblyDefinition assemblyDefinition =
+                        AssemblyDefinition.ReadAssembly(assemblyStream, readerParameters);
 
                     int foundPlugins = 0;
-                    int totalPlugins = CompilablePlugins.Count(p => p.CompilerErrors == null);
-                    for (int i = 0; i < definition.MainModule.Types.Count; i++)
+                    int totalPlugins = CompilablePlugins.Count(p => p.CompilerErrors.Count == 0);
+                    int typeCount = assemblyDefinition.MainModule.Types.Count;
+                    for (int i = 0; i < typeCount; i++)
                     {
                         if (foundPlugins == totalPlugins)
                         {
-                            Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Patched {foundPlugins} of {totalPlugins} plugins");
+                            Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
+                                $"Patched {foundPlugins} of {totalPlugins} plugins");
+
                             break;
                         }
+
                         try
                         {
-                            TypeDefinition type = definition.MainModule.Types[i];
-
-                            if (type.Namespace != "Oxide.Plugins")
+                            TypeDefinition typeDefinition = assemblyDefinition.MainModule.Types[i];
+                            if (typeDefinition.Namespace != "Oxide.Plugins" || !PluginNames.Contains(typeDefinition.Name))
                             {
                                 continue;
                             }
 
-                            if (PluginNames.Contains(type.Name))
+                            foundPlugins++;
+
+                            Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
+                                $"Preparing {typeDefinition.Name} for runtime patching. . .");
+
+                            MethodDefinition? constructor =
+                                typeDefinition.Methods.FirstOrDefault(methodDefinition => methodDefinition is
+                                {
+                                    IsStatic: false, IsConstructor: true, HasParameters: false, IsPublic: false
+                                });
+
+                            if (constructor != null)
                             {
-                                foundPlugins++;
+                                Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp",
+                                    $"User defined constructors are not supported. Please remove the constructor from {typeDefinition.Name}.cs"); // Should be allowed
 
-                                Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Preparing {type.Name} for runtime patching. . .");
-
-                                MethodDefinition constructor =
-                                    type.Methods.FirstOrDefault(
-                                        m => !m.IsStatic && m.IsConstructor && !m.HasParameters && !m.IsPublic);
-
-                                if (constructor != null)
-                                {
-                                    Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"User defined constructors are not supported. Please remove the constructor from {type.Name}.cs"); // Should be allowed
-                                    CompilablePlugin plugin = CompilablePlugins.SingleOrDefault(p => p.Name == type.Name);
-                                    if (plugin != null)
-                                    {
-                                        plugin.CompilerErrors = "Primary constructor in main class must be public";
-                                    }
-                                }
-                                else
-                                {
-                                    Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Patching DirectCallMethod on {type.Name}");
-                                    new DirectCallMethod(definition.MainModule, type, readerParameters);
-                                }
+                                CompilablePlugin? plugin =
+                                    CompilablePlugins.SingleOrDefault(p => p.Name == typeDefinition.Name);
+                                plugin?.CompilerErrors.Add("Primary constructor in main class must be public");
+                                continue;
                             }
+
+                            Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
+                                $"Patching DirectCallMethod on {typeDefinition.Name}");
+
+                            new DirectCallMethod(assemblyDefinition.MainModule, typeDefinition, baseAssembly);
                         }
-                        catch (Exception e)
+                        catch (Exception exception)
                         {
-                            Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to patch type at index {i}", e);
+                            Interface.Oxide.RootLogger.WriteDebug(LogType.Error, LogEvent.Compile, "CSharp", $"Failed to patch type at index {i}", exception);
                         }
                     }
 
-                    using (MemoryStream stream = new MemoryStream())
+                    using MemoryStream writeAssemblyStream = new();
+                    using MemoryStream writeSymbolStream = new();
+
+                    assemblyDefinition.Write(writeAssemblyStream, new WriterParameters
                     {
-                        definition.Write(stream, new WriterParameters() { WriteSymbols = false }) ;
-                        PatchedAssembly = stream.ToArray();
-                    }
+                        WriteSymbols = true,
+                        SymbolStream = writeSymbolStream,
+                        SymbolWriterProvider = new PortablePdbWriterProvider()
+                    });
+
+                    PatchedAssembly = writeAssemblyStream.ToArray();
+                    PatchedSymbols = writeSymbolStream.ToArray();
 
                     Interface.Oxide.NextTick(() =>
                     {
                         isPatching = false;
-                        callback(PatchedAssembly);
+                        callback(PatchedAssembly, PatchedSymbols);
                     });
                 }
-                catch (Exception ex)
+                catch (Exception exception)
                 {
                     Interface.Oxide.NextTick(() =>
                     {
                         isPatching = false;
-                        Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp", $"Failed to patch DirectCallHook method on plugins {PluginNames.ToSentence()}, performance may be degraded.", ex);
-                        callback(RawAssembly);
+                        Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp",
+                            $"Failed to patch DirectCallHook method on plugins {PluginNames.ToSentence()}, performance may be degraded.", exception);
+
+                        callback(RawAssembly, Symbols);
                     });
                 }
             });

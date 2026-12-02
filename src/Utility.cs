@@ -1,6 +1,4 @@
-﻿extern alias References;
-
-using Oxide.Core;
+extern alias References;
 using System;
 using System.Collections;
 using System.Collections.Generic;

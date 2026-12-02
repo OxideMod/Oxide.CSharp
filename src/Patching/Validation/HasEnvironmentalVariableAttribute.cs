@@ -1,5 +1,4 @@
-﻿using System;
-using Oxide.Plugins;
+using System;
 
 namespace Oxide.CSharp.Patching.Validation
 {

@@ -1,12 +1,4 @@
 extern alias References;
-
-using ObjectStream;
-using ObjectStream.Data;
-using Oxide.Core;
-using Oxide.Core.Logging;
-using Oxide.Logging;
-using Oxide.Plugins;
-using References::Mono.Unix.Native;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -17,54 +9,64 @@ using System.Net;
 using System.Net.Cache;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
+using Oxide.CompilerServices;
+using Oxide.Core;
 using Oxide.Core.Extensions;
+using Oxide.Core.Logging;
+using Oxide.CSharp.Common;
+using Oxide.CSharp.CompilerStream;
+using Oxide.Logging;
+using Oxide.Plugins;
+using Oxide.Pooling;
+using References::Mono.Unix.Native;
+using References::System.Text.Json;
 
 namespace Oxide.CSharp
 {
     internal class CompilerService
     {
-        private static readonly Regex SymbolEscapeRegex = new Regex(@"[^\w\d]", RegexOptions.Compiled);
-        private const string baseUrl = "https://downloads.oxidemod.com/artifacts/Oxide.Compiler/{0}/";
-        private Hash<int, Compilation> compilations;
-        private Queue<CompilerMessage> messageQueue;
-        private Process process;
-        private volatile int lastId;
-        private volatile bool ready;
-        private Core.Libraries.Timer.TimerInstance idleTimer;
-        private ObjectStreamClient<CompilerMessage> client;
-        private string filePath;
-        private string remoteName;
-        private string compilerBasicArguments = "-unsafe true --setting:Force true -ms true";
-        private static Regex fileErrorRegex = new Regex(@"^\[(?'Severity'\S+)\]\[(?'Code'\S+)\]\[(?'File'\S+)\] (?'Message'.+)$", RegexOptions.Compiled);
-        public bool Installed => File.Exists(filePath);
-        private float startTime;
-        private string[] preprocessor = null;
+        private readonly Hash<int, Compilation> _compilations;
+        private readonly Queue<CompilerMessage> _messageQueue = new();
+        private Process? _compilerProcess;
+        private volatile int _lastId;
+        private volatile bool _ready;
+        private Core.Libraries.Timer.TimerInstance _idleTimer;
+        private MessageBrokerService? _messageBrokerService;
+        private readonly string _filePath;
+        private string _remoteName;
+        private float _startTime;
+        private HashSet<string> _preprocessor;
+        private readonly string _pipeName;
+
+        public bool Installed => File.Exists(_filePath);
 
         public CompilerService(Extension extension)
         {
-            compilations = new Hash<int, Compilation>();
-            messageQueue = new Queue<CompilerMessage>();
-            string arc = IntPtr.Size == 8 ? "x64" : "x86";
-            filePath = Path.Combine(Interface.Oxide.RootDirectory, $"Oxide.Compiler");
-            string downloadUrl = string.Format(baseUrl, extension.Branch);
+            _compilations = new Hash<int, Compilation>();
+            _filePath = Path.Combine(Interface.Oxide.RootDirectory, $"Oxide.Compiler");
+            _pipeName = $"Oxide.Compiler.{Guid.NewGuid()}";
+
+            string downloadUrl = string.Format(Constants.CompilerDownloadUrl, extension.Branch);
             switch (Environment.OSVersion.Platform)
             {
                 case PlatformID.Win32NT:
                 case PlatformID.Win32S:
                 case PlatformID.Win32Windows:
-                    filePath += ".exe";
-                    remoteName = downloadUrl + $"win-{arc}.Compiler.exe";
+                {
+                    _filePath += ".exe";
+                    _remoteName = downloadUrl + $"win-x64.AOT.Compiler.exe";
                     break;
-
-                case PlatformID.MacOSX:
-                    remoteName = downloadUrl + "osx-x64.Compiler";
-                    break;
-
+                }
                 case PlatformID.Unix:
-                    remoteName = downloadUrl + "linux-x64.Compiler";
+                {
+                    _remoteName = downloadUrl + "linux-x64.Compiler";
                     break;
+                }
+                case PlatformID.MacOSX:
+                {
+                    throw new PlatformNotSupportedException("macOS is not supported for the compiler");
+                }
             }
 
             EnvironmentHelper.SetVariable("Path:Root", Interface.Oxide.RootDirectory);
@@ -84,9 +86,9 @@ namespace Oxide.CSharp
         {
             lock (CompilerFile.FileCache)
             {
-                object[] toRemove = ArrayPool.Get(CompilerFile.FileCache.Count);
+                string[] toRemove = new string[CompilerFile.FileCache.Count];
                 int index = 0;
-                foreach (var file in CompilerFile.FileCache)
+                foreach (KeyValuePair<string, CompilerFile> file in CompilerFile.FileCache)
                 {
                     if (file.Value.KeepCached)
                     {
@@ -99,98 +101,97 @@ namespace Oxide.CSharp
 
                 for (int i = 0; i < index; i++)
                 {
-                    string key = (string)toRemove[i];
+                    string key = toRemove[i];
                     Log(LogType.Info, $"Removing cached dependency {Path.GetFileName(key)}");
                     CompilerFile.FileCache.Remove(key);
                 }
-
-                ArrayPool.Free(toRemove);
             }
         }
 
         internal bool Precheck()
         {
-            List<string> preprocessorList = new List<string>()
+            HashSet<string> preprocessors = new()
             {
                 "OXIDE",
                 "OXIDEMOD"
             };
 
-            Extension game = Interface.Oxide.GetAllExtensions().SingleOrDefault(e => e.IsGameExtension);
+            IEnumerable<Extension> extensions = Interface.Oxide.GetAllExtensions();
 
-            if (game != null)
+            Extension? gameExtension = extensions.SingleOrDefault(extension => extension.IsGameExtension);
+            if (gameExtension != null)
             {
-                string name = game.Name.ToUpperInvariant();
-                string branch = game.Branch?.ToUpperInvariant() ?? "PUBLIC";
-                preprocessorList.Add(EscapeSymbolName(name));
-                preprocessorList.Add(EscapeSymbolName(name + "_" + branch));
+                string name = gameExtension.Name.ToUpperInvariant();
+                string branch = gameExtension.Branch?.ToUpperInvariant() ?? "PUBLIC";
+                preprocessors.Add(EscapeSymbolName(name));
+                preprocessors.Add(EscapeSymbolName(name + "_" + branch));
 
-                if (game.Version != default)
+                if (gameExtension.Version != default)
                 {
-                    preprocessorList.Add(EscapeSymbolName(name + "_" + game.Version));
-                    preprocessorList.Add(EscapeSymbolName(name + "_" + game.Version + "_" + branch));
+                    preprocessors.Add(EscapeSymbolName(name + "_" + gameExtension.Version));
+                    preprocessors.Add(EscapeSymbolName(name + "_" + gameExtension.Version + "_" + branch));
                 }
             }
 
-            foreach (Extension extension in Interface.Oxide.GetAllExtensions())
+            foreach (Extension extension in extensions)
             {
                 try
                 {
                     string prefix = $"{extension.Name.ToUpper()}_EXT";
                     foreach (string directive in extension.GetPreprocessorDirectives())
                     {
-                        if (!extension.IsGameExtension && !extension.IsCoreExtension && !directive.StartsWith(prefix))
+                        if (extension is { IsGameExtension: false, IsCoreExtension: false } && !directive.StartsWith(prefix))
                         {
                             Interface.Oxide.LogWarning("Missing extension preprocessor prefix '{0}' for directive '{1}' (by extension '{2}')", prefix, directive, extension.Name);
                         }
 
-                        preprocessorList.Add(EscapeSymbolName(directive));
+                        preprocessors.Add(EscapeSymbolName(directive));
                     }
                 }
-                catch (Exception ex)
+                catch (Exception exception)
                 {
-                    Interface.Oxide.LogException($"An error occurred processing preprocessor directives for extension `{extension.Name}`", ex);
+                    Interface.Oxide.LogException($"An error occurred processing preprocessor directives for extension `{extension.Name}`", exception);
                 }
             }
 
 #if DEBUG
-            preprocessorList.Add("DEBUG");
+            preprocessors.Add("DEBUG");
 #endif
 
-            if (Interface.Oxide.Config.Compiler.PreprocessorDirectives.Count > 0)
+            int preprocessorCount = Interface.Oxide.Config.Compiler.PreprocessorDirectives.Count;
+            for (int i = 0; i < preprocessorCount; i++)
             {
-                preprocessorList.AddRange(Interface.Oxide.Config.Compiler.PreprocessorDirectives);
+                preprocessors.Add(Interface.Oxide.Config.Compiler.PreprocessorDirectives[i]);
             }
 
             if (Interface.Oxide.Config.Compiler.Publicize ?? false)
             {
                 EnvironmentHelper.SetVariable("AllowPublicize", "true", force: true);
-                preprocessorList.Add("OXIDE_PUBLICIZED");
+                preprocessors.Add("OXIDE_PUBLICIZED");
             }
 
-            preprocessor = preprocessorList.Distinct().ToArray();
+            _preprocessor = preprocessors;
 
 #if DEBUG
-            Log(LogType.Debug, $"Preprocessors are: {string.Join(", ", preprocessor)}");
+            Log(LogType.Debug, $"Preprocessors are: {_preprocessor.JoinValues(", ")}");
 #endif
 
-
-            if (!DownloadFile(remoteName, filePath, 3))
+            if (!DownloadFile(_remoteName, _filePath))
             {
                 return false;
             }
 
-            return SetFilePermissions(filePath);
+            return SetFilePermissions(_filePath);
         }
 
         private bool Start()
         {
-            if (filePath == null)
+            if (_filePath == null)
             {
                 return false;
             }
 
-            if (process != null && process.Handle != IntPtr.Zero && !process.HasExited)
+            if (_compilerProcess != null && _compilerProcess.Handle != IntPtr.Zero && !_compilerProcess.HasExited)
             {
                 return true;
             }
@@ -198,7 +199,7 @@ namespace Oxide.CSharp
             try
             {
                 int attempts = 0;
-                while (!File.Exists(filePath))
+                while (!File.Exists(_filePath))
                 {
                     attempts++;
                     if (attempts > 3)
@@ -206,48 +207,48 @@ namespace Oxide.CSharp
                         throw new IOException($"Compiler failed to download after 3 attempts");
                     }
 
-                    Log(LogType.Error, $"Compiler doesn't exist at {filePath}, attempting to download again | Attempt: {attempts} of 3");
+                    Log(LogType.Error, $"Compiler doesn't exist at {_filePath}, attempting to download again | Attempt: {attempts} of 3");
                     Precheck();
                     Thread.Sleep(100);
                 }
             }
-            catch (Exception e)
+            catch (Exception exception)
             {
-                Log(LogType.Error, e.Message);
+                Log(LogType.Error, exception.Message);
                 return false;
             }
 
             Stop(false, "starting new process");
-            startTime = Interface.Oxide.Now;
-            string args = compilerBasicArguments + $" --parent {Process.GetCurrentProcess().Id} -l:file \"{Path.Combine(Interface.Oxide.LogDirectory, $"oxide.compiler_{DateTime.Now:yyyy-MM-dd}.log")}\"";
+            _startTime = Interface.Oxide.Now;
+            string args = Constants.CompilerBasicArguments + $" --parent {Process.GetCurrentProcess().Id} --pipe {_pipeName} -l:file \"{Path.Combine(Interface.Oxide.LogDirectory, $"oxide.compiler_{DateTime.Now:yyyy-MM-dd}.log")}\"";
 #if DEBUG
             args += " -v debug";
 #endif
             Log(LogType.Info, $"Starting compiler with parameters: {args}");
             try
             {
-                process = new Process
+                _compilerProcess = new Process
                 {
                     StartInfo =
                     {
-                        FileName = filePath,
+                        FileName = _filePath,
                         CreateNoWindow = true,
                         UseShellExecute = false,
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
                         Arguments = args
                     },
+
                     EnableRaisingEvents = true
                 };
-                process.Exited += OnProcessExited;
-                process.Start();
+
+                _compilerProcess.Exited += OnCompilerProcessExited;
+                _compilerProcess.Start();
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                process?.Dispose();
-                process = null;
-                Interface.Oxide.LogException($"Exception while starting compiler", ex);
-                if (filePath.Contains("'"))
+                _compilerProcess?.Dispose();
+                _compilerProcess = null;
+                Interface.Oxide.LogException($"Exception while starting compiler", exception);
+                if (_filePath.Contains("'"))
                 {
                     Interface.Oxide.LogError("Server directory path contains an apostrophe, compiler will not work until path is renamed");
                 }
@@ -256,105 +257,32 @@ namespace Oxide.CSharp
                     Interface.Oxide.LogError("Compiler may not be set as executable; chmod +x or 0744/0755 required");
                 }
 
-                if (ex.GetBaseException() != ex)
+                Exception baseException = exception.GetBaseException();
+                if (baseException != exception)
                 {
-                    Interface.Oxide.LogException("BaseException: ", ex.GetBaseException());
+                    Interface.Oxide.LogException("BaseException: ", baseException);
                 }
 
-                Win32Exception win32 = ex as Win32Exception;
-                if (win32 != null)
+                if (exception is Win32Exception win32Exception)
                 {
-                    Interface.Oxide.LogError($"Win32 NativeErrorCode: {win32.NativeErrorCode} ErrorCode: {win32.ErrorCode} HelpLink: {win32.HelpLink}");
+                    Interface.Oxide.LogError($"Win32 NativeErrorCode: {win32Exception.NativeErrorCode} ErrorCode: {win32Exception.ErrorCode} HelpLink: {win32Exception.HelpLink}");
                 }
             }
 
-            if (process == null)
+            if (_compilerProcess == null)
             {
                 return false;
             }
 
-            client = new ObjectStreamClient<CompilerMessage>(process.StandardOutput.BaseStream, process.StandardInput.BaseStream);
-            client.Message += OnMessage;
-            client.Error += OnError;
-            client.Start();
+            _messageBrokerService = new MessageBrokerService();
+            _messageBrokerService.OnMessageReceived += OnMessageReceived;
+            _messageBrokerService.Start(_pipeName);
             ResetIdleTimer();
             Interface.Oxide.LogInfo($"[CSharp] Started Oxide.Compiler v{GetCompilerVersion()} successfully");
             return true;
         }
 
-        internal void Stop(bool synchronous, string reason)
-        {
-            ready = false;
-            Process endedProcess = process;
-            ObjectStreamClient<CompilerMessage> stream = client;
-            if (endedProcess == null || stream == null)
-            {
-                return;
-            }
-
-            process = null;
-            client = null;
-            endedProcess.Exited -= OnProcessExited;
-            endedProcess.Refresh();
-            stream.Message -= OnMessage;
-            stream.Error -= OnError;
-
-            if (!string.IsNullOrEmpty(reason))
-            {
-                Interface.Oxide.LogInfo($"Shutting down compiler because {reason}");
-            }
-
-            if (!endedProcess.HasExited)
-            {
-                stream.PushMessage(new CompilerMessage { Type = CompilerMessageType.Exit });
-                if (synchronous)
-                {
-                    if (endedProcess.WaitForExit(10000))
-                    {
-                        Interface.Oxide.LogInfo("Compiler shutdown completed");
-                    }
-                    else
-                    {
-                        Interface.Oxide.LogWarning("Compiler failed to gracefully shutdown, killing the process...");
-                        endedProcess.Kill();
-                    }
-
-                    stream.Stop();
-                    stream = null;
-                    endedProcess.Close();
-                }
-                else
-                {
-                    ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        if (endedProcess.WaitForExit(10000))
-                        {
-                            Interface.Oxide.LogInfo("Compiler shutdown completed");
-                        }
-                        else
-                        {
-                            Interface.Oxide.LogWarning("Compiler failed to gracefully shutdown, killing the process...");
-                            endedProcess.Kill();
-                        }
-
-                        stream.Stop();
-                        stream = null;
-                        endedProcess.Close();
-                    });
-                }
-            }
-            else
-            {
-                stream.Stop();
-                stream = null;
-                endedProcess.Close();
-                Log(LogType.Info, "Released compiler resources");
-            }
-
-            ExpireFileCache();
-        }
-
-        private void OnMessage(ObjectStreamConnection<CompilerMessage, CompilerMessage> connection, CompilerMessage message)
+        private void OnMessageReceived(CompilerMessage message)
         {
             if (message == null)
             {
@@ -362,130 +290,210 @@ namespace Oxide.CSharp
                 return;
             }
 
+            Interface.Oxide.LogInfo($"Received message from compiler of type {message.Type}");
+
             switch (message.Type)
             {
-                case CompilerMessageType.Assembly:
-                    Compilation compilation = compilations[message.Id];
+                case MessageType.Data:
+                {
+                    Compilation compilation = _compilations[message.Id];
                     if (compilation == null)
                     {
                         Log(LogType.Error, "Compiler compiled an unknown assembly"); // TODO: Any way to clarify this?
                         return;
                     }
+
                     compilation.endedAt = Interface.Oxide.Now;
-                    string stdOutput = (string)message.ExtraData;
-                    if (stdOutput != null)
+                    Log(LogType.Info, $"Compiler returned data for compilation {compilation.name} (Took: {Math.Round((compilation.endedAt - compilation.startedAt) * 1000f)}ms) | Errors: {message.Errors?.Count}");
+
+                    if (message.Errors != null)
                     {
-                        foreach (string line in stdOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        int errorCount = message.Errors.Count;
+                        for (int i = 0; i < errorCount; i++)
                         {
-                            Match match = fileErrorRegex.Match(line.Trim());
-                            if (!match.Success)
-                            {
-                                continue;
-                            }
+                            CompilerError error = message.Errors[i];
+                            Log(LogType.Error, $"Compiler error for compilation {compilation.name}: {error.Message}");
 
-                            if (match.Groups["Severity"].Value != "Error")
-                            {
-                                continue;
-                            }
-
-                            string fileName = match.Groups["File"].Value;
-                            string scriptName = Path.GetFileNameWithoutExtension(fileName);
-                            string error = match.Groups["Message"].Value;
-
-                            CompilablePlugin compilablePlugin = compilation.plugins.SingleOrDefault(pl => pl.ScriptName == scriptName);
+                            CompilablePlugin? compilablePlugin =
+                                compilation.plugins.SingleOrDefault(pl => pl.ScriptName == error.File);
 
                             if (compilablePlugin == null)
                             {
-                                Interface.Oxide.LogError($"Unable to resolve script error to {fileName}: {error}");
+                                Interface.Oxide.LogError(
+                                    $"Unable to resolve script error to {error.File}: {error.Message}");
                                 continue;
                             }
 
-                            IEnumerable<string> missingRequirements = compilablePlugin.Requires.Where(name => !compilation.IncludesRequiredPlugin(name));
+                            IEnumerable<string> missingRequirements =
+                                compilablePlugin.Requires.Where(name => !compilation.IncludesRequiredPlugin(name));
 
-                            if (missingRequirements.Any())
+                            string[] missingRequirementsArray = missingRequirements.ToArray();
+                            if (missingRequirementsArray.Length > 0)
                             {
-                                compilablePlugin.CompilerErrors = $"Missing dependencies: {string.Join("," , missingRequirements.ToArray())}";
-                                Log(LogType.Error, $"[{match.Groups["Severity"].Value}][{scriptName}] Missing dependencies: {string.Join(",", missingRequirements.ToArray())}");
+                                compilablePlugin.CompilerErrors.Add(
+                                    $"Missing dependencies: {missingRequirementsArray.JoinValues(',')}");
+
+                                Log(LogType.Error, $"[{error.File}] Missing dependencies: {missingRequirementsArray.JoinValues(',')}");
                             }
                             else
                             {
-                                compilablePlugin.CompilerErrors = error.Trim().Replace(Interface.Oxide.PluginDirectory + Path.DirectorySeparatorChar, string.Empty);
+                                compilablePlugin.CompilerErrors.Add(error.Message);
+
+                                Log(LogType.Error, $"[{error.File}] {error.Message}");
                             }
                         }
                     }
-                    CompilationResult result = (CompilationResult)message.Data;
-                    if (result.Data == null || result.Data.Length == 0)
+
+                    CompilationResult? compilationResult = JsonSerializer.Deserialize<CompilationResult>(message.Data);
+                    if (compilationResult?.Data == null || compilationResult.Data.Length == 0)
                     {
                         compilation.Completed();
                     }
                     else
                     {
-                        compilation.Completed(result.Data, result.Symbols);
+                        compilation.Completed(compilationResult.Data, compilationResult.Symbols);
                     }
-                    compilations.Remove(message.Id);
+
+                    _compilations.Remove(message.Id);
 
                     break;
+                }
+                case MessageType.Error:
+                {
+                    Compilation compilation = _compilations[message.Id];
+                    _compilations.Remove(message.Id);
 
-                case CompilerMessageType.Error:
-                    Exception e = (Exception)message.Data;
-                    Compilation comp = compilations[message.Id];
-                    compilations.Remove(message.Id);
+                    CompilerError? compilerError = message?.Errors?[0];
+                    string errorMessage = compilerError?.Message ?? "Unknown error occurred in compiler";
 
-                    if (comp == null)
+                    if (compilation == null)
                     {
-                        Interface.Oxide.LogException("Compiler returned a error for a untracked compilation", e);
+                        Interface.Oxide.LogError($"Compiler returned a error for a untracked compilation: {errorMessage}");
                         return;
                     }
 
-                    foreach (var p in comp.plugins)
+                    foreach (CompilablePlugin compilablePlugin in compilation.plugins)
                     {
-                        p.CompilerErrors = e.Message;
+                        compilablePlugin.CompilerErrors.Add(errorMessage);
                     }
 
-                    comp.Completed();
+                    compilation.Completed();
                     break;
+                }
+                case MessageType.Ready:
+                {
+                    string logMessage =
+                        $"Ready signal received from compiler (Startup took: {Math.Round((Interface.Oxide.Now - _startTime) * 1000f)}ms)";
 
-                case CompilerMessageType.Ready:
-                    string logMessage = $"Ready signal received from compiler (Startup took: {Math.Round((Interface.Oxide.Now - startTime) * 1000f)}ms)";
-                    switch (messageQueue.Count)
+                    switch (_messageQueue.Count)
                     {
-                            case 0:
-                                Log(LogType.Info, logMessage);
-                                break;
-
-                            case 1:
-                                Log(LogType.Info, logMessage + ", sending compilation. . .");
-                                break;
-
-                            default:
-                                Log(LogType.Info, logMessage + $", sending {messageQueue.Count} compilations. . .");
-                                break;
-                    }
-
-                    connection.PushMessage(message);
-
-                    if (!ready)
-                    {
-                        ready = true;
-                        while (messageQueue.Count > 0)
+                        case 0:
                         {
-                            CompilerMessage msg = messageQueue.Dequeue();
-                            compilations[msg.Id].startedAt = Interface.Oxide.Now;
-                            connection.PushMessage(msg);
+                            Log(LogType.Info, logMessage);
+                            break;
+                        }
+                        case 1:
+                        {
+                            Log(LogType.Info, logMessage + ", sending compilation. . .");
+                            break;
+                        }
+                        default:
+                        {
+                            Log(LogType.Info, logMessage + $", sending {_messageQueue.Count} compilations. . .");
+                            break;
                         }
                     }
+
+                    if (!_ready)
+                    {
+                        _ready = true;
+
+                        while (_messageQueue.TryDequeue(out CompilerMessage compilerMessage))
+                        {
+                            _compilations[compilerMessage.Id].startedAt = Interface.Oxide.Now;
+                            _messageBrokerService?.SendMessage(compilerMessage);
+                        }
+                    }
+
                     break;
+                }
             }
 
-            Interface.Oxide.NextTick(() =>
+            Interface.Oxide.NextTick(ResetIdleTimer);
+        }
+
+        internal void Stop(bool synchronous, string reason)
+        {
+            _ready = false;
+            Process? compilerProcess = _compilerProcess;
+            if (compilerProcess == null)
             {
-                ResetIdleTimer();
-            });
+                return;
+            }
+
+            _compilerProcess = null;
+            compilerProcess.Exited -= OnCompilerProcessExited;
+            compilerProcess.Refresh();
+
+            if (!string.IsNullOrEmpty(reason))
+            {
+                Interface.Oxide.LogInfo($"Shutting down compiler because {reason}");
+            }
+
+            if (!compilerProcess.HasExited)
+            {
+                _messageBrokerService.SendShutdownMessage();
+
+                if (synchronous)
+                {
+                    if (compilerProcess.WaitForExit(10000))
+                    {
+                        Interface.Oxide.LogInfo("Compiler shutdown completed");
+                    }
+                    else
+                    {
+                        Interface.Oxide.LogWarning(
+                            "Compiler failed to gracefully shutdown, killing the process...");
+                        compilerProcess.Kill();
+                    }
+
+                    compilerProcess.Close();
+                }
+                else
+                {
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        if (compilerProcess.WaitForExit(50000))
+                        {
+                            Interface.Oxide.LogInfo("Compiler shutdown completed");
+                        }
+                        else
+                        {
+                            Interface.Oxide.LogWarning(
+                                "Compiler failed to gracefully shutdown, killing the process...");
+                            compilerProcess.Kill();
+                        }
+
+                        compilerProcess.Close();
+                    });
+                }
+            }
+            else
+            {
+                compilerProcess.Close();
+                Log(LogType.Info, "Released compiler resources");
+            }
+
+            _messageBrokerService.OnMessageReceived -= OnMessageReceived;
+            _messageBrokerService.Stop();
+            _messageBrokerService = null;
+
+            ExpireFileCache();
         }
 
         private void OnError(Exception exception) => OnCompilerFailed($"Compiler threw a error: {exception}");
 
-        private void OnProcessExited(object sender, EventArgs eventArgs)
+        private void OnCompilerProcessExited(object sender, EventArgs eventArgs)
         {
             Interface.Oxide.NextTick(() =>
             {
@@ -509,22 +517,23 @@ namespace Oxide.CSharp
 
         private void ResetIdleTimer()
         {
-            if (idleTimer != null)
+            _idleTimer?.Destroy();
+
+            if (!Interface.Oxide.Config.Compiler.IdleShutdown)
             {
-                idleTimer.Destroy();
+                return;
             }
 
-            if (Interface.Oxide.Config.Compiler.IdleShutdown)
-            {
-                idleTimer = Interface.Oxide.GetLibrary<Core.Libraries.Timer>().Once(Interface.Oxide.Config.Compiler.IdleTimeout, () => Stop(false, "idle shutdown"));
-            }
+            _idleTimer = Interface.Oxide.GetLibrary<Core.Libraries.Timer>().Once(Interface.Oxide.Config.Compiler.IdleTimeout,
+                () => Stop(false, "idle shutdown"));
         }
 
-        internal void Compile(CompilablePlugin[] plugins, Action<Compilation> callback)
+        internal void Compile(List<CompilablePlugin> plugins, Action<Compilation> callback)
         {
-            int id = lastId++;
-            Compilation compilation = new Compilation(id, callback, plugins);
-            compilations[id] = compilation;
+            ResetIdleTimer();
+            int id = _lastId++;
+            Compilation compilation = new(id, callback, plugins);
+            _compilations[id] = compilation;
             compilation.Prepare(() => EnqueueCompilation(compilation));
         }
 
@@ -546,87 +555,103 @@ namespace Oxide.CSharp
 
             compilation.Started();
 
-            HashSet<string> includedFiles = new HashSet<string>();
-
-            List<CompilerFile> sourceFiles = new List<CompilerFile>();
-            foreach (CompilablePlugin plugin in compilation.plugins)
+            HashSet<string> includedFiles = PoolFactory<HashSet<string>>.Shared.Take();
+            List<CompilerFile> sourceFiles = PoolFactory<List<CompilerFile>>.Shared.Take();
+            try
             {
-                string name = Path.GetFileName(plugin.ScriptPath ?? plugin.ScriptName);
-                if (plugin.ScriptSource == null || plugin.ScriptSource.Length == 0)
+                foreach (CompilablePlugin plugin in compilation.plugins)
                 {
-                    plugin.CompilerErrors = "No data contained in .cs file";
-                    Log(LogType.Error, $"Ignoring plugin {name}, file is empty");
-                    continue;
-                }
-
-                foreach (string include in plugin.IncludePaths.Distinct())
-                {
-                    if (includedFiles.Contains(include))
+                    string name = Path.GetFileName(plugin.ScriptPath ?? plugin.ScriptName);
+                    byte[]? scriptSource = plugin.ScriptSource;
+                    if (scriptSource == null || scriptSource.Length == 0)
                     {
-                        Interface.Oxide.LogWarning($"Tried to include {include} but it has already been added to the compilation");
+                        plugin.CompilerErrors.Add("No data contained in .cs file");
+                        Log(LogType.Error, $"Ignoring plugin {name}, file is empty");
                         continue;
                     }
 
-                    CompilerFile includeFile = new CompilerFile(include);
-                    if (includeFile.Data == null || includeFile.Data.Length == 0)
+                    foreach (string include in plugin.IncludePaths)
                     {
-                        Interface.Oxide.LogWarning($"Ignoring plugin {includeFile.Name}, file is empty");
-                        continue;
+                        if (includedFiles.Contains(include))
+                        {
+                            Interface.Oxide.LogWarning($"Tried to include {include} but it has already been added to the compilation");
+                            continue;
+                        }
+
+                        CompilerFile includeFile = new(include);
+                        if (includeFile.Data == null || includeFile.Data.Length == 0)
+                        {
+                            Interface.Oxide.LogWarning($"Ignoring plugin {includeFile.Name}, file is empty");
+                            continue;
+                        }
+
+                        Interface.Oxide.LogWarning($"Adding {includeFile.Name} to compilation project");
+
+                        sourceFiles.Add(includeFile);
+                        includedFiles.Add(include);
                     }
 
-                    Interface.Oxide.LogWarning($"Adding {includeFile.Name} to compilation project");
-
-                    sourceFiles.Add(includeFile);
-                    includedFiles.Add(include);
+                    Log(LogType.Info, $"Adding plugin {name} to compilation project");
+                    sourceFiles.Add(new CompilerFile(plugin.ScriptPath ?? plugin.ScriptName, scriptSource));
                 }
 
-                Log(LogType.Info, $"Adding plugin {name} to compilation project");
-                sourceFiles.Add(new CompilerFile(plugin.ScriptPath ?? plugin.ScriptName, plugin.ScriptSource));
-            }
+                if (sourceFiles.Count == 0)
+                {
+                    Interface.Oxide.LogError("Compilation job contained no valid plugins");
+                    _compilations.Remove(compilation.id);
+                    compilation.Completed();
+                    return;
+                }
 
-            if (sourceFiles.Count == 0)
-            {
-                Interface.Oxide.LogError("Compilation job contained no valid plugins");
-                compilations.Remove(compilation.id);
-                compilation.Completed();
-                return;
-            }
+                CompilerData compilerData = new()
+                {
+                    OutputFile = compilation.name,
+                    SourceFiles = sourceFiles,
+                    ReferenceFiles = compilation.references.Values.ToArray(),
+                    Preprocessor = _preprocessor,
+                    Debug = Debugger.IsAttached,
+                };
 
-            CompilerData data = new CompilerData
-            {
-                OutputFile = compilation.name,
-                SourceFiles = sourceFiles.ToArray(),
-                ReferenceFiles = compilation.references.Values.ToArray(),
-                Preprocessor = preprocessor
-                #if DEBUG
-                , Debug = true
-                #endif
-            };
+                CompilerMessage compilerMessage = new()
+                {
+                    Id = compilation.id,
+                    Type = MessageType.Data,
+                    Data = JsonSerializer.SerializeToUtf8Bytes(compilerData),
+                };
 
-            CompilerMessage message = new CompilerMessage { Id = compilation.id, Data = data, Type = CompilerMessageType.Compile };
-            if (ready)
-            {
-                compilation.startedAt = Interface.Oxide.Now;
-                client.PushMessage(message);
+                if (_ready)
+                {
+                    compilation.startedAt = Interface.Oxide.Now;
+                    _messageBrokerService.SendMessage(compilerMessage);
+                }
+                else
+                {
+                    _messageQueue.Enqueue(compilerMessage);
+                }
             }
-            else
+            finally
             {
-                messageQueue.Enqueue(message);
+                includedFiles.Clear();
+                sourceFiles.Clear();
+
+                PoolFactory<HashSet<string>>.Shared.Return(includedFiles);
+                PoolFactory<List<CompilerFile>>.Shared.Return(sourceFiles);
             }
         }
 
         private void OnCompilerFailed(string reason)
         {
-            foreach (Compilation compilation in compilations.Values)
+            foreach (Compilation compilation in _compilations.Values)
             {
                 foreach (CompilablePlugin plugin in compilation.plugins)
                 {
-                    plugin.CompilerErrors = reason;
+                    plugin.CompilerErrors.Add(reason);
                 }
 
                 compilation.Completed();
             }
-            compilations.Clear();
+
+            _compilations.Clear();
         }
 
         private static bool SetFilePermissions(string filePath)
@@ -635,14 +660,16 @@ namespace Oxide.CSharp
             {
                 case PlatformID.Unix:
                 case PlatformID.MacOSX:
+                {
                     break;
-
+                }
                 default:
+                {
                     return true;
+                }
             }
 
             string name = Path.GetFileName(filePath);
-
             try
             {
                 if (Syscall.access(filePath, AccessModes.X_OK) == 0)
@@ -650,9 +677,9 @@ namespace Oxide.CSharp
                     Log(LogType.Info, $"{name} is executable");
                 }
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Interface.Oxide.LogException($"Unable to check {name} for executable permission", ex);
+                Interface.Oxide.LogException($"Unable to check {name} for executable permission", exception);
             }
             try
             {
@@ -660,10 +687,11 @@ namespace Oxide.CSharp
                 Interface.Oxide.LogInfo($"File permissions set for {name}");
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Interface.Oxide.LogException($"Could not set {filePath} as executable, please set manually", ex);
+                Interface.Oxide.LogException($"Could not set {filePath} as executable, please set manually", exception);
             }
+
             return false;
         }
 
@@ -693,10 +721,7 @@ namespace Oxide.CSharp
                     Interface.Oxide.LogInfo($"[CSharp] Downloading {fileName}. . .");
                 }
 
-                byte[] data;
-                int code;
-                bool newerFound;
-                if (!TryDownload(url, retries, ref retry, last, out data, out code, out newerFound, ref md5))
+                if (!TryDownload(url, retries, ref retry, last, out byte[] data, out int code, out bool newerFound, ref md5))
                 {
                     string attemptVerb = retries == 1 ? "attempt" : "attempts";
                     Interface.Oxide.LogError($"[CSharp] Failed to download {fileName} after {retry} {attemptVerb} with response code '{code}', please manually download it from {url} and save it here {path}");
@@ -727,9 +752,9 @@ namespace Oxide.CSharp
 
                 return true;
             }
-            catch (Exception e)
+            catch (Exception exception)
             {
-                Interface.Oxide.LogException($"Unexpected error occurred while trying to download {fileName}, please manually download it from {url} and save it here {path}", e);
+                Interface.Oxide.LogException($"Unexpected error occurred while trying to download {fileName}, please manually download it from {url} and save it here {path}", exception);
                 return false;
             }
         }
@@ -793,23 +818,28 @@ namespace Oxide.CSharp
                 switch (statusCode)
                 {
                     case 304:
+                    {
                         newerFound = false;
                         return true;
-
+                    }
                     case 200:
+                    {
                         break;
-
+                    }
                     default:
+                    {
                         if (current <= retries)
                         {
                             current++;
                             Thread.Sleep(1000);
-                            return TryDownload(url, retries, ref current, lastModified, out data, out code, out newerFound, ref md5);
+                            return TryDownload(url, retries, ref current, lastModified, out data, out code,
+                                out newerFound, ref md5);
                         }
                         else
                         {
                             return false;
                         }
+                    }
                 }
 
                 MemoryStream fs = new MemoryStream();
@@ -861,7 +891,8 @@ namespace Oxide.CSharp
             return false;
         }
 
-        private static void Log(LogType type, string message, Exception exception = null) => Interface.Oxide.RootLogger.WriteDebug(type, LogEvent.Compile, "CSharp", message, exception);
+        private static void Log(LogType type, string message, Exception exception = null) =>
+            Interface.Oxide.RootLogger.WriteDebug(type, LogEvent.Compile, "CSharp", message, exception);
 
         private string GetCompilerVersion()
         {
@@ -870,7 +901,7 @@ namespace Oxide.CSharp
                 return "0.0.0";
             }
 
-            FileVersionInfo version = FileVersionInfo.GetVersionInfo(filePath);
+            FileVersionInfo version = FileVersionInfo.GetVersionInfo(_filePath);
             return version.FileVersion;
         }
 
@@ -890,7 +921,7 @@ namespace Oxide.CSharp
         /// <returns></returns>
         private string EscapeSymbolName(string name)
         {
-            return SymbolEscapeRegex.Replace(name, "_");
+            return Constants.SymbolEscapeRegex.Replace(name, "_");
         }
     }
 }

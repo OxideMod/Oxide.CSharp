@@ -1,20 +1,22 @@
-﻿using Oxide.Core;
-using Oxide.Core.Plugins;
-using Oxide.Core.Logging;
-using Oxide.CSharp;
-using Oxide.Logging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
-using Oxide.Core.Libraries;
+using Oxide.Core;
+using Oxide.Core.Logging;
+using Oxide.Core.Plugins;
+using Oxide.CSharp;
+using Oxide.CSharp.Common;
+using Oxide.Logging;
+using Oxide.Pooling;
 
 namespace Oxide.Plugins
 {
     public class CSharpPluginLoader : PluginLoader
     {
         public static string[] DefaultReferences = { "mscorlib", "Oxide.Core", "Oxide.CSharp", "Oxide.Common", "System", "System.Core", "System.Data", "System.Xml" };
-        public static HashSet<string> PluginReferences = new HashSet<string>(DefaultReferences);
+        public static HashSet<string> PluginReferences = new(DefaultReferences);
         public static CSharpPluginLoader Instance;
 
         private static CSharpExtension extension;
@@ -22,32 +24,33 @@ namespace Oxide.Plugins
         private static readonly string[] AssemblyBlacklist = { "Newtonsoft.Json", "protobuf-net", "websocket-sharp" };
         private Core.Libraries.Timer timer { get; } = Interface.Oxide.GetLibrary<Core.Libraries.Timer>();
 
-        public static CompilablePlugin GetCompilablePlugin(string directory, string name)
-        {
-            string className = Regex.Replace(name, "_", "");
-            if (!plugins.TryGetValue(className, out CompilablePlugin plugin))
-            {
-                plugin = new CompilablePlugin(extension, Instance, directory, name);
-                plugins[className] = plugin;
-            }
-            return plugin;
-        }
+        private readonly List<CompilablePlugin> _compilationQueue = new List<CompilablePlugin>();
+        private readonly CompilerService _compiler;
 
         public override string FileExtension => ".cs";
-
-        private List<CompilablePlugin> compilationQueue = new List<CompilablePlugin>();
-        private CompilerService compiler;
 
         public CSharpPluginLoader(CSharpExtension extension)
         {
             Instance = this;
             CSharpPluginLoader.extension = extension;
-            compiler = new CompilerService(extension);
+            _compiler = new CompilerService(extension);
+        }
+
+        public static CompilablePlugin GetCompilablePlugin(string directory, string name)
+        {
+            string className = Regex.Replace(name, "_", "");
+            if (!plugins.TryGetValue(className, out CompilablePlugin? plugin))
+            {
+                plugin = new CompilablePlugin(extension, Instance, directory, name);
+                plugins[className] = plugin;
+            }
+
+            return plugin;
         }
 
         public void OnModLoaded()
         {
-            compiler.Precheck();
+            _compiler.Precheck();
 
             // Include references to all loaded game extensions and any assemblies they reference
             foreach (Core.Extensions.Extension extension in Interface.Oxide.GetAllExtensions())
@@ -57,7 +60,7 @@ namespace Oxide.Plugins
                     continue;
                 }
 
-                System.Reflection.Assembly assembly = extension.GetType().Assembly;
+                Assembly assembly = extension.GetType().Assembly;
                 string assemblyName = assembly.GetName().Name;
 
                 if (AssemblyBlacklist.Contains(assemblyName))
@@ -66,19 +69,25 @@ namespace Oxide.Plugins
                 }
 
                 PluginReferences.Add(assemblyName);
-                foreach (System.Reflection.AssemblyName reference in assembly.GetReferencedAssemblies())
+
+                AssemblyName[] referencedAssemblies = assembly.GetReferencedAssemblies();
+                int referencedAssemblyCount = referencedAssemblies.Length;
+                for (int i = 0; i < referencedAssemblyCount; i++)
                 {
-                    if (reference != null)
+                    AssemblyName reference = referencedAssemblies[i];
+                    if (reference == null)
                     {
-                        PluginReferences.Add(reference.Name);
+                        continue;
                     }
+
+                    PluginReferences.Add(reference.Name);
                 }
             }
         }
 
         public override IEnumerable<string> ScanDirectory(string directory)
         {
-            bool installed = compiler.Installed;
+            bool installed = _compiler.Installed;
             if (!installed)
             {
                 yield break;
@@ -126,7 +135,7 @@ namespace Oxide.Plugins
         /// <param name="name"></param>
         public override void Reload(string directory, string name)
         {
-            if (Regex.Match(directory, @"\\include\b", RegexOptions.IgnoreCase).Success)
+            if (Constants.IncludeRegex.Match(directory).Success)
             {
                 name = $"Oxide.{name}";
                 foreach (CompilablePlugin plugin in plugins.Values)
@@ -202,12 +211,14 @@ namespace Oxide.Plugins
                     IEnumerable<string> loadingRequirements = plugin.Requires.Where(r => LoadingPlugins.Contains(r));
                     if (loadingRequirements.Any())
                     {
-                        Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"{plugin.Name} plugin is waiting for requirements to be loaded: {loadingRequirements.ToSentence()}");
+                        Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
+                            $"{plugin.Name} plugin is waiting for requirements to be loaded: {loadingRequirements.ToSentence()}");
                     }
                     else
                     {
-                        Interface.Oxide.LogError($"{plugin.Name} plugin requires missing dependencies: {missingRequirements.ToSentence()}");
-                        PluginErrors[plugin.Name] = $"Missing dependencies: {missingRequirements.ToSentence()}";
+                        string sentence = missingRequirements.ToSentence();
+                        Interface.Oxide.LogError($"{plugin.Name} plugin requires missing dependencies: {sentence}");
+                        GetPluginErrors(plugin.Name).Add($"Missing dependencies: {sentence}");
                         PluginLoadingCompleted(plugin);
                     }
                 }
@@ -239,15 +250,28 @@ namespace Oxide.Plugins
                 Compilation.Current.Add(plugin);
                 return;
             }
-            if (compilationQueue.Count < 1)
+
+            if (_compilationQueue.Count < 1)
             {
                 Interface.Oxide.NextTick(() =>
                 {
-                    CompileAssembly(compilationQueue.ToArray());
-                    compilationQueue.Clear();
+                    List<CompilablePlugin> compilablePlugins = PoolFactory<List<CompilablePlugin>>.Shared.Take();
+                    try
+                    {
+                        compilablePlugins.AddRange(_compilationQueue);
+                        _compilationQueue.Clear();
+
+                        CompileAssembly(compilablePlugins);
+                    }
+                    finally
+                    {
+                        compilablePlugins.Clear();
+                        PoolFactory<List<CompilablePlugin>>.Shared.Return(compilablePlugins);
+                    }
                 });
             }
-            compilationQueue.Add(plugin);
+
+            _compilationQueue.Add(plugin);
         }
 
         public void PluginLoadingStarted(CompilablePlugin plugin)
@@ -269,53 +293,67 @@ namespace Oxide.Plugins
             foreach (string loadingName in LoadingPlugins.ToArray())
             {
                 CompilablePlugin loadingPlugin = GetCompilablePlugin(plugin.Directory, loadingName);
-                if (loadingPlugin.IsLoading && loadingPlugin.Requires.Contains(plugin.Name))
+                if (!loadingPlugin.IsLoading || !loadingPlugin.Requires.Contains(plugin.Name))
                 {
-                    Load(loadingPlugin);
+                    continue;
                 }
+
+                Load(loadingPlugin);
             }
         }
 
-        private void CompileAssembly(CompilablePlugin[] plugins)
+        private void CompileAssembly(List<CompilablePlugin> plugins)
         {
-            compiler.Compile(plugins, compilation =>
+            _compiler.Compile(plugins, compilation =>
             {
                 if (compilation.compiledAssembly == null)
                 {
                     foreach (CompilablePlugin plugin in compilation.plugins)
                     {
                         plugin.OnCompilationFailed();
-                        PluginErrors[plugin.Name] = $"Failed to compile: {plugin.CompilerErrors}";
-                        Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}: {plugin.CompilerErrors}");
-                    }
-                }
-                else
-                {
-                    if (compilation.plugins.Count > 0)
-                    {
-                        string[] compiledNames = compilation.plugins.Where(pl => string.IsNullOrEmpty(pl.CompilerErrors)).Select(pl => pl.Name).ToArray();
-                        string verb = compiledNames.Length > 1 ? "were" : "was";
-                        Interface.Oxide.LogInfo($"{compiledNames.ToSentence()} {verb} compiled successfully in {Math.Round(compilation.duration * 1000f)}ms");
+                        string errors = plugin.CompilerErrors.JoinValues(Environment.NewLine);
+                        GetPluginErrors(plugin.Name).Add($"Failed to compile:{Environment.NewLine}{errors}");
+                        Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}:{Environment.NewLine}{errors}");
                     }
 
+                    return;
+                }
+
+                if (compilation.plugins.Count == 0)
+                {
+                    return;
+                }
+
+                List<string> compiledPlugins = PoolFactory<List<string>>.Shared.Take();
+                try
+                {
                     foreach (CompilablePlugin plugin in compilation.plugins)
                     {
-                        if (plugin.CompilerErrors == null)
-                        {
-                            Interface.Oxide.UnloadPlugin(plugin.Name);
-                            plugin.OnCompilationSucceeded(compilation.compiledAssembly);
-                        }
-                        else
+                        if (plugin.CompilerErrors.Count > 0)
                         {
                             plugin.OnCompilationFailed();
-                            PluginErrors[plugin.Name] = $"Failed to compile: {plugin.CompilerErrors}";
-                            Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}: {plugin.CompilerErrors}");
+                            string errors = plugin.CompilerErrors.JoinValues(Environment.NewLine);
+                            GetPluginErrors(plugin.Name).Add($"Failed to compile:{Environment.NewLine}{errors}");
+                            Interface.Oxide.LogError($"Error while compiling {plugin.ScriptName}:{Environment.NewLine}{errors}");
+                            continue;
                         }
+
+                        Interface.Oxide.UnloadPlugin(plugin.Name);
+                        plugin.OnCompilationSucceeded(compilation.compiledAssembly);
+                        compiledPlugins.Add(plugin.Name);
                     }
+
+                    string verb = compiledPlugins.Count > 1 ? "were" : "was";
+                    Interface.Oxide.LogInfo($"{compiledPlugins.JoinValues(", ")} {verb} compiled successfully in {Math.Round(compilation.duration * 1000f)}ms");
+                }
+                finally
+                {
+                    compiledPlugins.Clear();
+                    PoolFactory<List<string>>.Shared.Return(compiledPlugins);
                 }
             });
         }
 
-        public void OnShutdown() => compiler.Stop(true, "framework shutting down");
+        public void OnShutdown() => _compiler.Stop(true, "framework shutting down");
     }
 }

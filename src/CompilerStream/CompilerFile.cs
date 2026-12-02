@@ -1,17 +1,27 @@
-﻿using Oxide.CSharp.Patching;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Oxide.CSharp.Patching;
 
-namespace ObjectStream.Data
+namespace Oxide.CSharp.CompilerStream
 {
     [Serializable]
     public class CompilerFile
     {
-        [NonSerialized]
-        internal readonly static Dictionary<string, CompilerFile> FileCache = new Dictionary<string, CompilerFile>(StringComparer.InvariantCultureIgnoreCase);
+        public string Name { get; set; }
+        public byte[] Data { get; set; }
 
-        public static CompilerFile CachedReadFile(string directory, string fileName, byte[] data = null)
+        [NonSerialized]
+        internal DateTime LastRead;
+
+        [NonSerialized]
+        internal bool KeepCached = false;
+
+        [NonSerialized]
+        internal static readonly Dictionary<string, CompilerFile> FileCache =
+            new Dictionary<string, CompilerFile>(StringComparer.InvariantCultureIgnoreCase);
+
+        public static CompilerFile? CachedReadFile(string directory, string fileName, byte[]? data = null)
         {
             string fullPath = Path.Combine(directory, fileName);
 
@@ -24,6 +34,7 @@ namespace ObjectStream.Data
                     {
                         file.Data = data;
                     }
+
                     file.LastRead = DateTime.Now;
                     return file;
                 }
@@ -51,15 +62,6 @@ namespace ObjectStream.Data
 
             return file;
         }
-
-        public string Name { get; set; }
-        public byte[] Data { get; set; }
-
-        [NonSerialized]
-        internal DateTime LastRead;
-
-        [NonSerialized]
-        internal bool KeepCached = false;
 
         internal CompilerFile(string name, byte[] data)
         {
