@@ -1,6 +1,7 @@
 extern alias References;
 using Oxide.Core;
 using Oxide.CSharp.Common;
+using Oxide.Plugins;
 using References::Mono.Cecil;
 
 namespace Oxide.CSharp;
@@ -16,6 +17,10 @@ internal class AssemblyResolver : IAssemblyResolver
     {
         _resolver = new DefaultAssemblyResolver();
         _resolver.AddSearchDirectory(Interface.Oxide.ExtensionDirectory);
+        foreach (string directory in CSharpPluginLoader.ReferenceDirectories)
+        {
+            _resolver.AddSearchDirectory(directory);
+        }
 
         if (RuntimeReferences.IsCoreClr)
         {

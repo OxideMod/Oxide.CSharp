@@ -16,6 +16,11 @@ namespace Oxide.Plugins
     {
         public static string[] DefaultReferences = { "mscorlib", "Oxide.Core", "Oxide.CSharp", "Oxide.Common", "System", "System.Core", "System.Data", "System.Xml" };
         public static HashSet<string> PluginReferences = new(DefaultReferences);
+        public static bool IgnoreAccessChecks;
+        public static Func<string, string, IReadOnlyCollection<string>, string>? SourceFixer;
+        public static List<string> ReferenceDirectories = new();
+        public static HashSet<string> ExcludedReferences = new(StringComparer.OrdinalIgnoreCase);
+        public static HashSet<string> IgnoredReferencePrefixes = new();
         public static CSharpPluginLoader Instance;
 
         private static CSharpExtension extension;

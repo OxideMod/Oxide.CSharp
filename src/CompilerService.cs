@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Oxide.CompilerServices;
@@ -139,6 +140,7 @@ namespace Oxide.CSharp
                     }
 
                     byte[] includeSource = File.ReadAllBytes(include);
+                    includeSource = ApplySourceFixer(Path.GetFileName(include), includeSource);
                     if (includeSource.Length == 0)
                     {
                         Interface.Oxide.LogWarning($"Ignoring include {Path.GetFileName(include)}, file is empty");
@@ -148,7 +150,7 @@ namespace Oxide.CSharp
                     sourceFiles.Add(CompilerFile.FromBytes(Path.GetFileName(include), includeSource));
                 }
 
-                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath, plugin.ScriptSource));
+                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath, ApplySourceFixer(Path.GetFileName(plugin.ScriptPath), plugin.ScriptSource)));
             }
 
             CompilerData data = new CompilerData();
@@ -157,6 +159,27 @@ namespace Oxide.CSharp
             data.Preprocessor = _preprocessor;
             data.Debug = Debugger.IsAttached;
             return data;
+        }
+
+        private byte[] ApplySourceFixer(string name, byte[] data)
+        {
+            Func<string, string, IReadOnlyCollection<string>, string>? fixer = CSharpPluginLoader.SourceFixer;
+            if (fixer == null)
+            {
+                return data;
+            }
+
+            try
+            {
+                string text = Encoding.UTF8.GetString(data);
+                string fixedText = fixer(name, text, _preprocessor);
+                return fixedText == text ? data : Encoding.UTF8.GetBytes(fixedText);
+            }
+            catch (Exception exception)
+            {
+                Interface.Oxide.LogException($"Source fixer failed for {name}, using the original source", exception);
+                return data;
+            }
         }
 
         private void OnCompiled(Compilation compilation, Task<CompilationResult> task)
@@ -179,7 +202,6 @@ namespace Oxide.CSharp
 
         private void ApplyResult(Compilation compilation, CompilationResult result)
         {
-
             foreach (CompilerError error in result.Errors)
             {
                 CompilablePlugin plugin = compilation.plugins.SingleOrDefault(pl => pl.ScriptName == error.File);

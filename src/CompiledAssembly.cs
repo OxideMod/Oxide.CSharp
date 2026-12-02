@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 #if NET
 using System.Runtime.Loader;
 #endif
@@ -43,6 +44,32 @@ namespace Oxide.Plugins
             RawAssembly = rawAssembly;
             PluginNames = CompilablePlugins.Select(pl => pl.Name).ToArray();
             Symbols = symbols;
+        }
+
+        private static byte[] IgnoreAccessChecks(byte[] rawAssembly)
+        {
+            using AssemblyResolver assemblyResolver = new();
+            ReaderParameters readerParameters = new() { AssemblyResolver = assemblyResolver };
+            using MemoryStream assemblyStream = new(rawAssembly);
+            using AssemblyDefinition assembly = AssemblyDefinition.ReadAssembly(assemblyStream, readerParameters);
+            IgnoreAccessChecks(assembly);
+
+            using MemoryStream writeAssemblyStream = new();
+            assembly.Write(writeAssemblyStream);
+            return writeAssemblyStream.ToArray();
+        }
+
+        private static void IgnoreAccessChecks(AssemblyDefinition assembly)
+        {
+            ModuleDefinition module = assembly.MainModule;
+            MethodReference constructor = module.ImportReference(typeof(IgnoresAccessChecksToAttribute).GetConstructor(new[] { typeof(string) }));
+
+            foreach (AssemblyNameReference reference in module.AssemblyReferences.ToArray())
+            {
+                CustomAttribute access = new(constructor);
+                access.ConstructorArguments.Add(new CustomAttributeArgument(module.TypeSystem.String, reference.Name));
+                assembly.CustomAttributes.Add(access);
+            }
         }
 
         public void LoadAssembly(Action<bool> callback)
@@ -161,6 +188,11 @@ namespace Oxide.Plugins
                         }
                     }
 
+                    if (CSharpPluginLoader.IgnoreAccessChecks)
+                    {
+                        IgnoreAccessChecks(assemblyDefinition);
+                    }
+
                     using MemoryStream writeAssemblyStream = new();
                     using MemoryStream writeSymbolStream = new();
 
@@ -182,12 +214,32 @@ namespace Oxide.Plugins
                 }
                 catch (Exception exception)
                 {
+                    byte[] assembly = RawAssembly;
+                    byte[] symbols = Symbols;
+                    Exception? accessException = null;
+                    if (CSharpPluginLoader.IgnoreAccessChecks)
+                    {
+                        try
+                        {
+                            assembly = IgnoreAccessChecks(RawAssembly);
+                            symbols = null;
+                        }
+                        catch (Exception ex)
+                        {
+                            accessException = ex;
+                        }
+                    }
+
                     Interface.Oxide.NextTick(() =>
                     {
                         isPatching = false;
                         Interface.Oxide.LogException($"Failed to patch direct hook calls on {PluginNames.ToSentence()}, hooks are called through reflection", exception);
+                        if (accessException != null)
+                        {
+                            Interface.Oxide.LogException($"Failed to allow {PluginNames.ToSentence()} access to non-public game members, they will throw when they use one", accessException);
+                        }
 
-                        callback(RawAssembly, Symbols);
+                        callback(assembly, symbols);
                     });
                 }
             });
