@@ -18,6 +18,7 @@ namespace Oxide.Plugins
     internal class Compilation
     {
         public static Compilation? Current;
+        internal static readonly object CurrentLock = new object();
 
         internal string name;
         internal Action<Compilation> callback;
@@ -33,13 +34,17 @@ namespace Oxide.Plugins
 
         // Plugins that passed preparation so far, only touched by the preparation thread.
         private readonly List<CompilablePlugin> preparedPlugins = new List<CompilablePlugin>();
+        private readonly List<CompilablePlugin> failedPlugins = new List<CompilablePlugin>();
 
         internal Compilation(Action<Compilation> callback, List<CompilablePlugin> plugins)
         {
             this.callback = callback;
             queuedPlugins = new ConcurrentHashSet<CompilablePlugin>(plugins);
 
-            Current ??= this;
+            lock (CurrentLock)
+            {
+                Current ??= this;
+            }
 
             int pluginCount = plugins.Count;
             for (int i = 0; i < pluginCount; i++)
@@ -97,6 +102,25 @@ namespace Oxide.Plugins
             return compilablePlugin is { CompilerErrors.Count: 0 };
         }
 
+        private bool TryTakeQueuedPlugin(out CompilablePlugin plugin)
+        {
+            lock (CurrentLock)
+            {
+                if (queuedPlugins.TryDequeue(out plugin))
+                {
+                    Current ??= this;
+                    return true;
+                }
+
+                if (Current == this)
+                {
+                    Current = null;
+                }
+
+                return false;
+            }
+        }
+
         internal void Prepare(Action callback)
         {
             ThreadPool.QueueUserWorkItem(_ =>
@@ -107,10 +131,8 @@ namespace Oxide.Plugins
 
                     AddDefaultReferences();
 
-                    while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
+                    while (TryTakeQueuedPlugin(out CompilablePlugin plugin))
                     {
-                        Current ??= this;
-
                         if (!CacheScriptLines(plugin))
                         {
                             ClearScriptInfo(plugin);
@@ -130,12 +152,6 @@ namespace Oxide.Plugins
                         }
 
                         CacheModifiedScripts();
-
-                        // We don't want the main thread to be able to add more plugins which could be missed
-                        if (queuedPlugins.Count == 0 && Current == this)
-                        {
-                            Current = null;
-                        }
                     }
 
                     preparedPlugins.Sort((x, y) => string.Compare(x.Name, y.Name, StringComparison.Ordinal));
@@ -148,6 +164,7 @@ namespace Oxide.Plugins
 
                     Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp", $"Done preparing compilation: {plugins.Select(p => p.Name).ToSentence()}");
 
+                    ReportFailures();
                     callback();
                 }
                 catch (Exception ex)
@@ -174,14 +191,17 @@ namespace Oxide.Plugins
 
             preparedPlugins.Clear();
 
-            while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
+            lock (CurrentLock)
             {
-                plugins.Add(plugin);
-            }
+                while (queuedPlugins.TryDequeue(out CompilablePlugin plugin))
+                {
+                    plugins.Add(plugin);
+                }
 
-            if (Current == this)
-            {
-                Current = null;
+                if (Current == this)
+                {
+                    Current = null;
+                }
             }
 
             foreach (CompilablePlugin plugin in plugins)
@@ -189,6 +209,7 @@ namespace Oxide.Plugins
                 plugin.CompilerErrors.Add(error);
             }
 
+            ReportFailures();
             Completed();
         }
 
@@ -574,9 +595,35 @@ namespace Oxide.Plugins
                 return;
             }
 
+            plugin.LastCompiledAt = default;
             queuedPlugins.Remove(plugin);
             preparedPlugins.Remove(plugin);
-            plugin.OnCompilationFailed();
+            failedPlugins.Add(plugin);
+        }
+
+        private void ReportFailures()
+        {
+            if (failedPlugins.Count == 0)
+            {
+                return;
+            }
+
+            CompilablePlugin[] failed = failedPlugins.ToArray();
+            failedPlugins.Clear();
+            Interface.Oxide.NextTick(() =>
+            {
+                foreach (CompilablePlugin plugin in failed)
+                {
+                    try
+                    {
+                        plugin.OnCompilationFailed();
+                    }
+                    catch (Exception ex)
+                    {
+                        Interface.Oxide.LogException($"Exception while reporting the failed compilation of {plugin.Name}", ex);
+                    }
+                }
+            });
         }
     }
 }

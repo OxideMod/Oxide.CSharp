@@ -202,10 +202,14 @@ namespace Oxide.Plugins
 
         public void CompilationRequested(CompilablePlugin plugin)
         {
-            if (Compilation.Current != null)
+            lock (Compilation.CurrentLock)
             {
-                Compilation.Current.Add(plugin);
-                return;
+                Compilation? current = Compilation.Current;
+                if (current != null)
+                {
+                    current.Add(plugin);
+                    return;
+                }
             }
 
             if (_compilationQueue.Count < 1)
