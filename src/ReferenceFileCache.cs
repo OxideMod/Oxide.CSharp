@@ -128,6 +128,7 @@ namespace Oxide.CSharp
             }
 
             AddDirectory(directories, Interface.Oxide.ExtensionDirectory);
+            AddDirectory(directories, Interface.Oxide.UserExtensionDirectory);
 
             string[] result = new string[directories.Count];
             directories.CopyTo(result);

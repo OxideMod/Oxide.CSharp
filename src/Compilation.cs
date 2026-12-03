@@ -291,6 +291,12 @@ namespace Oxide.Plugins
 
         private static string ResolveReferencePath(string fileName)
         {
+            string userPath = Path.Combine(Interface.Oxide.UserExtensionDirectory, fileName);
+            if (!Core.Extensions.ExtensionManager.IsOxideExtension(Path.GetFileNameWithoutExtension(fileName)) && File.Exists(userPath))
+            {
+                return userPath;
+            }
+
             string path = Path.Combine(Interface.Oxide.ExtensionDirectory, fileName);
             if (File.Exists(path))
             {
