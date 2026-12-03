@@ -449,7 +449,7 @@ namespace Oxide.Plugins
             {
                 AssemblyNameReference reference = assemblyDefinition.MainModule.AssemblyReferences[i];
                 // TODO: Fix Oxide.References to avoid these and other dependency conflicts
-                if (reference.Name.StartsWith("Newtonsoft.Json") || reference.Name.StartsWith("Rust.Workshop"))
+                if (reference.Name.StartsWith("Newtonsoft.Json"))
                 {
                     continue;
                 }
