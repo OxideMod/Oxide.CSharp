@@ -4,7 +4,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Oxide.CompilerServices;
@@ -126,6 +125,11 @@ namespace Oxide.CSharp
 
         private CompilerData BuildCompilerData(Compilation compilation)
         {
+            string[] referencePaths = new string[0];
+            if (RuntimeReferences.IsCoreClr)
+            {
+                referencePaths = compilation.referencePaths.Values.ToArray();
+            }
             HashSet<string> includedFiles = new HashSet<string>();
             List<CompilerFile> sourceFiles = new List<CompilerFile>();
 
@@ -140,7 +144,7 @@ namespace Oxide.CSharp
                     }
 
                     byte[] includeSource = File.ReadAllBytes(include);
-                    includeSource = ApplySourceFixer(Path.GetFileName(include), includeSource);
+                    includeSource = ApplySourceFixer(Path.GetFileName(include), includeSource, referencePaths);
                     if (includeSource.Length == 0)
                     {
                         Interface.Oxide.LogWarning($"Ignoring include {Path.GetFileName(include)}, file is empty");
@@ -150,7 +154,7 @@ namespace Oxide.CSharp
                     sourceFiles.Add(CompilerFile.FromBytes(Path.GetFileName(include), includeSource));
                 }
 
-                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath, ApplySourceFixer(Path.GetFileName(plugin.ScriptPath), plugin.ScriptSource)));
+                sourceFiles.Add(CompilerFile.FromBytes(plugin.ScriptPath, ApplySourceFixer(Path.GetFileName(plugin.ScriptPath), plugin.ScriptSource, referencePaths)));
             }
 
             CompilerData data = new CompilerData();
@@ -161,19 +165,17 @@ namespace Oxide.CSharp
             return data;
         }
 
-        private byte[] ApplySourceFixer(string name, byte[] data)
+        private byte[] ApplySourceFixer(string name, byte[] data, string[] paths)
         {
-            Func<string, string, IReadOnlyCollection<string>, string>? fixer = CSharpPluginLoader.SourceFixer;
-            if (fixer == null)
-            {
-                return data;
-            }
-
             try
             {
-                string text = Encoding.UTF8.GetString(data);
-                string fixedText = fixer(name, text, _preprocessor);
-                return fixedText == text ? data : Encoding.UTF8.GetBytes(fixedText);
+                byte[] fixedData = data;
+                foreach (Extension extension in Interface.Oxide.GetAllExtensions())
+                {
+                    fixedData = extension.FixSource(name, fixedData, _preprocessor, paths);
+                }
+
+                return fixedData;
             }
             catch (Exception exception)
             {

@@ -27,6 +27,7 @@ namespace Oxide.Plugins
         internal float startedAt;
         internal float endedAt;
         internal Hash<string, CompilerFile> references = new Hash<string, CompilerFile>();
+        internal Hash<string, string> referencePaths = new Hash<string, string>();
         internal CompiledAssembly compiledAssembly;
         internal float duration => endedAt - startedAt;
 
@@ -128,6 +129,7 @@ namespace Oxide.Plugins
                 try
                 {
                     references.Clear();
+                    referencePaths.Clear();
 
                     AddDefaultReferences();
 
@@ -244,6 +246,7 @@ namespace Oxide.Plugins
                 else
                 {
                     references[Path.GetFileName(path)] = ReferenceFileCache.Read(path, true);
+                    referencePaths[Path.GetFileName(path)] = path;
                 }
             }
 
@@ -263,6 +266,7 @@ namespace Oxide.Plugins
                 // Framework assemblies are sent as they are, game folder files are publicized as before
                 bool isFramework = string.Equals(Path.GetDirectoryName(path), runtimeDirectory, StringComparison.OrdinalIgnoreCase);
                 references[Path.GetFileName(path)] = ReferenceFileCache.Read(path, !isFramework);
+                referencePaths[Path.GetFileName(path)] = path;
             }
         }
 
@@ -543,7 +547,9 @@ namespace Oxide.Plugins
                 Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
                     $"{reference} has been added as a reference");
 
-                references[referenceString] = ReferenceFileCache.Read(ResolveReferencePath(referenceString), true);
+                string referencePath = ResolveReferencePath(referenceString);
+                references[referenceString] = ReferenceFileCache.Read(referencePath, true);
+                referencePaths[referenceString] = referencePath;
             }
 
             plugin.References.Add(reference);
