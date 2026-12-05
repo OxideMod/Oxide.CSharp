@@ -25,7 +25,10 @@ namespace Oxide.Plugins
 
         public FSWatcher Watcher { get; private set; }
 
+        public FSWatcher CompiledWatcher { get; private set; }
+
         private CSharpPluginLoader loader;
+        private CompiledPluginLoader compiledLoader;
 
         public CSharpExtension(ExtensionManager manager) : base(manager)
         {
@@ -45,6 +48,8 @@ namespace Oxide.Plugins
         {
             loader = new CSharpPluginLoader(this);
             Manager.RegisterPluginLoader(loader);
+            compiledLoader = new CompiledPluginLoader(this);
+            Manager.RegisterPluginLoader(compiledLoader);
 
             Interface.Oxide.OnFrame(OnFrame);
         }
@@ -53,6 +58,8 @@ namespace Oxide.Plugins
         {
             Watcher = new FSWatcher(pluginDirectory, "*.cs");
             Manager.RegisterPluginChangeWatcher(Watcher);
+            CompiledWatcher = new FSWatcher(pluginDirectory, "*.dll");
+            Manager.RegisterPluginChangeWatcher(CompiledWatcher);
         }
 
         public override void OnModLoad() => loader.OnModLoaded();
@@ -66,7 +73,13 @@ namespace Oxide.Plugins
         private void OnFrame(float delta)
         {
             object[] args = new object[] { delta };
-            foreach (System.Collections.Generic.KeyValuePair<string, Core.Plugins.Plugin> kv in loader.LoadedPlugins)
+            CallOnFrame(loader, args);
+            CallOnFrame(compiledLoader, args);
+        }
+
+        private static void CallOnFrame(CompiledPluginLoader pluginLoader, object[] args)
+        {
+            foreach (System.Collections.Generic.KeyValuePair<string, Core.Plugins.Plugin> kv in pluginLoader.LoadedPlugins)
             {
                 CSharpPlugin plugin = kv.Value as CSharpPlugin;
                 if (plugin != null && plugin.HookedOnFrame)

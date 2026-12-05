@@ -28,6 +28,7 @@ namespace Oxide.Plugins
         internal float endedAt;
         internal Hash<string, CompilerFile> references = new Hash<string, CompilerFile>();
         internal Hash<string, string> referencePaths = new Hash<string, string>();
+        private readonly HashSet<string> compiledRequirements = new HashSet<string>();
         internal CompiledAssembly compiledAssembly;
         internal float duration => endedAt - startedAt;
 
@@ -87,7 +88,12 @@ namespace Oxide.Plugins
 
             foreach (Core.Plugins.Plugin pl in Interface.Oxide.RootPluginManager.GetPlugins().Where(pl => pl is CSharpPlugin))
             {
-                CompilablePlugin loadedPlugin = CSharpPluginLoader.GetCompilablePlugin(plugin.Directory, pl.Name);
+                if (pl.Loader != plugin.Loader)
+                {
+                    continue;
+                }
+
+                CompilablePlugin loadedPlugin = plugin.Loader.GetPlugin(plugin.Directory, pl.Name);
                 if (!loadedPlugin.Requires.Contains(plugin.Name))
                 {
                     continue;
@@ -99,6 +105,11 @@ namespace Oxide.Plugins
 
         internal bool IncludesRequiredPlugin(string name)
         {
+            if (compiledRequirements.Contains(name))
+            {
+                return true;
+            }
+
             CompilablePlugin compilablePlugin = plugins.SingleOrDefault(pl => pl.Name == name);
             return compilablePlugin is { CompilerErrors.Count: 0 };
         }
@@ -130,6 +141,7 @@ namespace Oxide.Plugins
                 {
                     references.Clear();
                     referencePaths.Clear();
+                    compiledRequirements.Clear();
 
                     AddDefaultReferences();
 
@@ -378,6 +390,11 @@ namespace Oxide.Plugins
                     plugin.Requires.Add(dependencyName);
                     if (!File.Exists(Path.Combine(plugin.Directory, $"{dependencyName}.cs")))
                     {
+                        if (AddCompiledDependency(plugin, dependencyName))
+                        {
+                            continue;
+                        }
+
                         Interface.Oxide.LogError($"{plugin.Name} plugin requires missing dependency: {dependencyName}");
                         plugin.CompilerErrors.Add($"Missing dependency: {dependencyName}");
                         RemovePlugin(plugin);
@@ -462,6 +479,28 @@ namespace Oxide.Plugins
                 plugin.CompilerErrors.Add(message);
                 RemovePlugin(plugin);
             }
+        }
+
+        private bool AddCompiledDependency(CompilablePlugin plugin, string dependencyName)
+        {
+            string path = Path.Combine(plugin.Directory, $"{dependencyName}.dll");
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            byte[]? rawAssembly = CompiledPluginFile.ReadAssembly(path);
+            if (rawAssembly == null)
+            {
+                return false;
+            }
+
+            string fileName = $"{dependencyName}.dll";
+            references[fileName] = CompilerFile.FromBytes(fileName, rawAssembly);
+            referencePaths[fileName] = path;
+            compiledRequirements.Add(dependencyName);
+            Interface.Oxide.NextTick(() => CompiledPluginLoader.LoadRequirement(dependencyName));
+            return true;
         }
 
         private void AddDependency(CompilablePlugin plugin)
@@ -557,62 +596,50 @@ namespace Oxide.Plugins
 
         private bool CacheScriptLines(CompilablePlugin plugin)
         {
-            const int maxAttempts = 600;
-            int attempts = 0;
-            while (true)
+            if (File.Exists(plugin.ScriptPath))
             {
-                try
+                plugin.CheckLastModificationTime();
+                if (plugin.LastCachedScriptAt == plugin.LastModifiedAt)
                 {
-                    if (!File.Exists(plugin.ScriptPath))
-                    {
-                        Interface.Oxide.LogWarning("Script no longer exists: {0}", plugin.Name);
-                        plugin.CompilerErrors.Add("Plugin file was deleted");
-                        RemovePlugin(plugin);
-                        return false;
-                    }
-
-                    plugin.CheckLastModificationTime();
-                    if (plugin.LastCachedScriptAt == plugin.LastModifiedAt)
-                    {
-                        return true;
-                    }
-
-                    using StreamReader streamReader = File.OpenText(plugin.ScriptPath);
-                    List<string> lines = new List<string>();
-                    while (!streamReader.EndOfStream)
-                    {
-                        lines.Add(streamReader.ReadLine());
-                    }
-
-                    plugin.ScriptLines = lines.ToArray();
-                    plugin.ScriptEncoding = streamReader.CurrentEncoding;
-                    plugin.LastCachedScriptAt = plugin.LastModifiedAt;
-
-                    if (preparedPlugins.Remove(plugin))
-                    {
-                        queuedPlugins.Add(plugin);
-                    }
-
                     return true;
                 }
-                catch (IOException)
-                {
-                    attempts++;
-                    if (attempts == 1)
-                    {
-                        Interface.Oxide.LogWarning("Waiting for another application to stop using script: {0}", plugin.Name);
-                    }
-                    else if (attempts >= maxAttempts)
-                    {
-                        Interface.Oxide.LogError("Script is still in use by another application: {0}", plugin.Name);
-                        plugin.CompilerErrors.Add("Plugin file is in use by another application");
-                        RemovePlugin(plugin);
-                        return false;
-                    }
-
-                    Thread.Sleep(50);
-                }
             }
+
+            byte[]? data = PluginFileReader.ReadBytes(plugin.ScriptPath, plugin.Name);
+            if (data == null)
+            {
+                if (File.Exists(plugin.ScriptPath))
+                {
+                    Interface.Oxide.LogError("Script is still in use by another application: {0}", plugin.Name);
+                    plugin.CompilerErrors.Add("Plugin file is in use by another application");
+                }
+                else
+                {
+                    Interface.Oxide.LogWarning("Script no longer exists: {0}", plugin.Name);
+                    plugin.CompilerErrors.Add("Plugin file was deleted");
+                }
+
+                RemovePlugin(plugin);
+                return false;
+            }
+
+            using StreamReader streamReader = new StreamReader(new MemoryStream(data));
+            List<string> lines = new List<string>();
+            while (!streamReader.EndOfStream)
+            {
+                lines.Add(streamReader.ReadLine());
+            }
+
+            plugin.ScriptLines = lines.ToArray();
+            plugin.ScriptEncoding = streamReader.CurrentEncoding;
+            plugin.LastCachedScriptAt = plugin.LastModifiedAt;
+
+            if (preparedPlugins.Remove(plugin))
+            {
+                queuedPlugins.Add(plugin);
+            }
+
+            return true;
         }
 
         private void CacheModifiedScripts()

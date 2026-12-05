@@ -33,6 +33,9 @@ namespace Oxide.Plugins
         public bool IsLoading;
         public bool IsBatch => CompilablePlugins.Length > 1;
 
+        internal string? ImageName;
+        internal Dictionary<string, string> BoundImages = new Dictionary<string, string>();
+
         private List<Action<bool>> loadCallbacks = new List<Action<bool>>();
         private bool isPatching;
         private bool isLoaded;
@@ -72,6 +75,25 @@ namespace Oxide.Plugins
             }
         }
 
+        internal bool IsBindingCurrent()
+        {
+            if (BoundImages.Count == 0)
+            {
+                return true;
+            }
+
+            Dictionary<string, string> images = CompiledPluginLoader.GetLoadedImages();
+            foreach (KeyValuePair<string, string> bound in BoundImages)
+            {
+                if (!images.TryGetValue(bound.Key, out string? image) || image != bound.Value)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         public void LoadAssembly(Action<bool> callback)
         {
             if (isLoaded)
@@ -89,17 +111,34 @@ namespace Oxide.Plugins
 
             ValidateAssembly((assembly, symbols) =>
             {
+                try
+                {
+                    if (assembly == null)
+                    {
+                        throw new InvalidOperationException("The assembly could not be prepared for loading");
+                    }
+
+                    if (!IsBindingCurrent())
+                    {
+                        throw new InvalidOperationException("A required plugin was reloaded while the assembly was being prepared");
+                    }
+
 #if NET
-                LoadedAssembly = AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(assembly),
-                    symbols == null ? null : new MemoryStream(symbols));
+                    LoadedAssembly = AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(assembly),
+                        symbols == null ? null : new MemoryStream(symbols));
 #else
-                LoadedAssembly = Assembly.Load(assembly, symbols);
+                    LoadedAssembly = Assembly.Load(assembly, symbols);
 #endif
-                isLoaded = true;
+                    isLoaded = true;
+                }
+                catch (Exception exception)
+                {
+                    Interface.Oxide.LogException($"Failed to load the assembly of {PluginNames.ToSentence()}", exception);
+                }
 
                 foreach (Action<bool> loadingCallbacks in loadCallbacks)
                 {
-                    loadingCallbacks(true);
+                    loadingCallbacks(isLoaded);
                 }
 
                 loadCallbacks.Clear();
@@ -108,9 +147,54 @@ namespace Oxide.Plugins
             });
         }
 
+        private bool MustBind(Dictionary<string, string> images)
+        {
+            if (ImageName != null)
+            {
+                return true;
+            }
+
+            foreach (CompilablePlugin plugin in CompilablePlugins)
+            {
+                foreach (string requirement in plugin.Requires)
+                {
+                    if (images.ContainsKey(requirement))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private void Bind(AssemblyDefinition assemblyDefinition, Dictionary<string, string> images)
+        {
+            if (ImageName != null)
+            {
+                assemblyDefinition.Name.Name = ImageName;
+            }
+
+            Dictionary<string, string> boundImages = new Dictionary<string, string>();
+            foreach (AssemblyNameReference reference in assemblyDefinition.MainModule.AssemblyReferences)
+            {
+                if (images.TryGetValue(reference.Name, out string? image))
+                {
+                    boundImages[reference.Name] = image;
+                    reference.Name = image;
+                    reference.Version = new Version(0, 0, 0, 0);
+                }
+            }
+
+            BoundImages = boundImages;
+        }
+
         private void ValidateAssembly(Action<byte[], byte[]> callback)
         {
             isPatching = true;
+            Dictionary<string, string> images = CompiledPluginLoader.GetLoadedImages();
+            bool mustBind = MustBind(images);
+
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
@@ -118,9 +202,7 @@ namespace Oxide.Plugins
                     using AssemblyResolver assemblyResolver = new();
                     ReaderParameters readerParameters = new()
                     {
-                        AssemblyResolver = assemblyResolver,
-                        ReadSymbols = true,
-                        SymbolReaderProvider = new PortablePdbReaderProvider()
+                        AssemblyResolver = assemblyResolver
                     };
 
                     using AssemblyDefinition baseAssembly = AssemblyDefinition.ReadAssembly(Constants.CSharpPath,
@@ -131,11 +213,18 @@ namespace Oxide.Plugins
                         });
 
                     using MemoryStream assemblyStream = new(RawAssembly);
-                    using MemoryStream symbolStream = new(Symbols);
-                    readerParameters.SymbolStream = symbolStream;
+                    using MemoryStream symbolStream = new(Symbols ?? new byte[0]);
+                    if (Symbols != null)
+                    {
+                        readerParameters.ReadSymbols = true;
+                        readerParameters.SymbolReaderProvider = new PortablePdbReaderProvider();
+                        readerParameters.SymbolStream = symbolStream;
+                    }
 
                     using AssemblyDefinition assemblyDefinition =
                         AssemblyDefinition.ReadAssembly(assemblyStream, readerParameters);
+
+                    Bind(assemblyDefinition, images);
 
                     int foundPlugins = 0;
                     int totalPlugins = CompilablePlugins.Count(p => p.CompilerErrors.Count == 0);
@@ -198,18 +287,27 @@ namespace Oxide.Plugins
 
                     assemblyDefinition.Write(writeAssemblyStream, new WriterParameters
                     {
-                        WriteSymbols = true,
+                        WriteSymbols = Symbols != null,
                         SymbolStream = writeSymbolStream,
                         SymbolWriterProvider = new PortablePdbWriterProvider()
                     });
 
                     PatchedAssembly = writeAssemblyStream.ToArray();
-                    PatchedSymbols = writeSymbolStream.ToArray();
+                    PatchedSymbols = Symbols == null ? null : writeSymbolStream.ToArray();
 
                     Interface.Oxide.NextTick(() =>
                     {
                         isPatching = false;
                         callback(PatchedAssembly, PatchedSymbols);
+                    });
+                }
+                catch (Exception exception) when (mustBind)
+                {
+                    Interface.Oxide.NextTick(() =>
+                    {
+                        isPatching = false;
+                        Interface.Oxide.LogException($"Failed to prepare the assembly of {PluginNames.ToSentence()}", exception);
+                        callback(null, null);
                     });
                 }
                 catch (Exception exception)

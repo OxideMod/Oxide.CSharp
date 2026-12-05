@@ -2,17 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Text.RegularExpressions;
 using Oxide.Core;
-using Oxide.Core.Logging;
-using Oxide.Core.Plugins;
+using Oxide.Core.Plugins.Watchers;
 using Oxide.CSharp;
 using Oxide.CSharp.Common;
-using Oxide.Logging;
 
 namespace Oxide.Plugins
 {
-    public class CSharpPluginLoader : PluginLoader
+    public class CSharpPluginLoader : CompiledPluginLoader
     {
         public static string[] DefaultReferences = { "mscorlib", "Oxide.Core", "Oxide.CSharp", "Oxide.Common", "System", "System.Core", "System.Data", "System.Xml" };
         public static HashSet<string> PluginReferences = new(DefaultReferences);
@@ -22,33 +19,26 @@ namespace Oxide.Plugins
         public static HashSet<string> IgnoredReferencePrefixes = new();
         public static CSharpPluginLoader Instance;
 
-        private static CSharpExtension extension;
-        private static Dictionary<string, CompilablePlugin> plugins = new Dictionary<string, CompilablePlugin>();
         private static readonly string[] AssemblyBlacklist = { "Newtonsoft.Json", "protobuf-net", "websocket-sharp" };
-        private Core.Libraries.Timer timer { get; } = Interface.Oxide.GetLibrary<Core.Libraries.Timer>();
 
         private readonly List<CompilablePlugin> _compilationQueue = new List<CompilablePlugin>();
         private readonly CompilerService _compiler;
 
         public override string FileExtension => ".cs";
 
-        public CSharpPluginLoader(CSharpExtension extension)
+        internal override FSWatcher Watcher => Extension.Watcher;
+
+        protected override bool ReusesUnchangedAssembly => true;
+
+        public CSharpPluginLoader(CSharpExtension extension) : base(extension)
         {
             Instance = this;
-            CSharpPluginLoader.extension = extension;
             _compiler = new CompilerService();
         }
 
         public static CompilablePlugin GetCompilablePlugin(string directory, string name)
         {
-            string className = Regex.Replace(name, "_", "");
-            if (!plugins.TryGetValue(className, out CompilablePlugin? plugin))
-            {
-                plugin = new CompilablePlugin(extension, Instance, directory, name);
-                plugins[className] = plugin;
-            }
-
-            return plugin;
+            return Instance.GetPlugin(directory, name);
         }
 
         public void OnModLoaded()
@@ -81,34 +71,12 @@ namespace Oxide.Plugins
             return _compiler.Installed ? base.ScanDirectory(directory) : Enumerable.Empty<string>();
         }
 
-        public override Plugin Load(string directory, string name)
-        {
-            CompilablePlugin compilablePlugin = GetCompilablePlugin(directory, name);
-            if (compilablePlugin.IsLoading)
-            {
-                Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp", $"Load requested for plugin which is already loading: {compilablePlugin.Name}");
-                return null;
-            }
-
-            if (LoadedPlugins.ContainsKey(compilablePlugin.Name))
-            {
-                // Attempt to compile the plugin before unloading the old version
-                timer.Once(0.5f, () => Load(compilablePlugin));
-            }
-            else
-            {
-                Load(compilablePlugin);
-            }
-
-            return null;
-        }
-
         public override void Reload(string directory, string name)
         {
             if (Constants.IncludeRegex.Match(directory).Success)
             {
                 name = $"Oxide.{name}";
-                foreach (CompilablePlugin plugin in plugins.Values)
+                foreach (CompilablePlugin plugin in GetPlugins())
                 {
                     if (!plugin.References.Contains(name))
                     {
@@ -122,89 +90,10 @@ namespace Oxide.Plugins
                 return;
             }
 
-            CompilablePlugin compilablePlugin = GetCompilablePlugin(directory, name);
-            if (compilablePlugin.IsLoading)
-            {
-                Interface.Oxide.RootLogger.WriteDebug(LogType.Warning, LogEvent.Compile, "CSharp", $"Reload requested for plugin which is already loading: {compilablePlugin.Name}");
-                return;
-            }
-
-            // Attempt to compile the plugin before unloading the old version
-            Load(compilablePlugin);
+            base.Reload(directory, name);
         }
 
-        public override void Unloading(Plugin pluginBase)
-        {
-            CSharpPlugin plugin = pluginBase as CSharpPlugin;
-            if (plugin == null)
-            {
-                return;
-            }
-
-            LoadedPlugins.Remove(plugin.Name);
-
-            // Unload plugins which require this plugin first
-            foreach (CompilablePlugin compilablePlugin in plugins.Values)
-            {
-                if (compilablePlugin.Requires.Contains(plugin.Name))
-                {
-                    Interface.Oxide.UnloadPlugin(compilablePlugin.Name);
-                }
-            }
-        }
-
-        public void Load(CompilablePlugin plugin)
-        {
-            PluginLoadingStarted(plugin);
-
-            plugin.Compile(compiled =>
-            {
-                if (!compiled)
-                {
-                    PluginLoadingCompleted(plugin);
-                    return;
-                }
-
-                IEnumerable<string> loadedLoadingRequirements = plugin.Requires.Where(r => LoadedPlugins.ContainsKey(r) && LoadingPlugins.Contains(r));
-                foreach (string loadedPlugin in loadedLoadingRequirements)
-                {
-                    Interface.Oxide.UnloadPlugin(loadedPlugin);
-                }
-
-                IEnumerable<string> missingRequirements = plugin.Requires.Where(r => !LoadedPlugins.ContainsKey(r));
-                if (missingRequirements.Any())
-                {
-                    IEnumerable<string> loadingRequirements = plugin.Requires.Where(r => LoadingPlugins.Contains(r));
-                    if (loadingRequirements.Any())
-                    {
-                        Interface.Oxide.RootLogger.WriteDebug(LogType.Info, LogEvent.Compile, "CSharp",
-                            $"{plugin.Name} plugin is waiting for requirements to be loaded: {loadingRequirements.ToSentence()}");
-                    }
-                    else
-                    {
-                        string sentence = missingRequirements.ToSentence();
-                        Interface.Oxide.LogError($"{plugin.Name} plugin requires missing dependencies: {sentence}");
-                        GetPluginErrors(plugin.Name).Add($"Missing dependencies: {sentence}");
-                        PluginLoadingCompleted(plugin);
-                    }
-                }
-                else
-                {
-                    Interface.Oxide.UnloadPlugin(plugin.Name);
-                    plugin.LoadPlugin(pl =>
-                    {
-                        if (pl != null)
-                        {
-                            LoadedPlugins[pl.Name] = pl;
-                        }
-
-                        PluginLoadingCompleted(plugin);
-                    });
-                }
-            });
-        }
-
-        public void CompilationRequested(CompilablePlugin plugin)
+        public override void CompilationRequested(CompilablePlugin plugin)
         {
             lock (Compilation.CurrentLock)
             {
@@ -227,34 +116,6 @@ namespace Oxide.Plugins
             }
 
             _compilationQueue.Add(plugin);
-        }
-
-        public void PluginLoadingStarted(CompilablePlugin plugin)
-        {
-            // Let the Oxide core know that this plugin will be loading asynchronously
-            if (!LoadingPlugins.Contains(plugin.Name))
-            {
-                LoadingPlugins.Add(plugin.Name);
-            }
-
-            plugin.IsLoading = true;
-        }
-
-        private void PluginLoadingCompleted(CompilablePlugin plugin)
-        {
-            LoadingPlugins.Remove(plugin.Name);
-            plugin.IsLoading = false;
-
-            foreach (string loadingName in LoadingPlugins.ToArray())
-            {
-                CompilablePlugin loadingPlugin = GetCompilablePlugin(plugin.Directory, loadingName);
-                if (!loadingPlugin.IsLoading || !loadingPlugin.Requires.Contains(plugin.Name))
-                {
-                    continue;
-                }
-
-                Load(loadingPlugin);
-            }
         }
 
         private void CompileAssembly(List<CompilablePlugin> plugins)

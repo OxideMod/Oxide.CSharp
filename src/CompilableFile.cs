@@ -13,7 +13,7 @@ namespace Oxide.Plugins
         private static object compileLock = new object();
 
         public CSharpExtension Extension;
-        public CSharpPluginLoader Loader;
+        public CompiledPluginLoader Loader;
         public string Name;
         public string Directory;
         public string ScriptName;
@@ -38,13 +38,13 @@ namespace Oxide.Plugins
 
         public byte[] ScriptSource => ScriptEncoding.GetBytes(ScriptLines.JoinValues(Environment.NewLine));
 
-        public CompilableFile(CSharpExtension extension, CSharpPluginLoader loader, string directory, string name)
+        public CompilableFile(CSharpExtension extension, CompiledPluginLoader loader, string directory, string name)
         {
             Extension = extension;
             Loader = loader;
             Directory = directory;
             ScriptName = name;
-            ScriptPath = Path.Combine(Directory, $"{ScriptName}.cs");
+            ScriptPath = Path.Combine(Directory, $"{ScriptName}{loader.FileExtension}");
             Name = Regex.Replace(ScriptName, "_", "");
             CompilerErrors = new HashSet<string>();
             CheckLastModificationTime();

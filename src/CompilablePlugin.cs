@@ -9,7 +9,7 @@ namespace Oxide.Plugins
         public CompiledAssembly LastGoodAssembly;
         public bool IsLoading;
 
-        public CompilablePlugin(CSharpExtension extension, CSharpPluginLoader loader, string directory, string name) : base(extension, loader, directory, name)
+        public CompilablePlugin(CSharpExtension extension, CompiledPluginLoader loader, string directory, string name) : base(extension, loader, directory, name)
         {
         }
 
@@ -29,13 +29,29 @@ namespace Oxide.Plugins
 
             CompiledAssembly.LoadAssembly(loaded =>
             {
+                if (!loaded)
+                {
+                    InitFailed($"Unable to load {ScriptName}");
+                    return;
+                }
+
                 if (CompilerErrors.Count > 0)
                 {
                     InitFailed($"Unable to load {ScriptName}. {CompilerErrors.JoinValues(Environment.NewLine)}");
                     return;
                 }
 
-                Type type = CompiledAssembly.LoadedAssembly.GetType($"Oxide.Plugins.{Name}");
+                Type type;
+                try
+                {
+                    type = CompiledAssembly.LoadedAssembly.GetType($"Oxide.Plugins.{Name}");
+                }
+                catch (Exception ex)
+                {
+                    InitFailed($"Unable to load {ScriptName}. {ex}");
+                    return;
+                }
+
                 if (type == null)
                 {
                     InitFailed($"Unable to find main plugin class: {Name}");
@@ -82,7 +98,7 @@ namespace Oxide.Plugins
                     return;
                 }
 
-                plugin.Watcher = Extension.Watcher;
+                plugin.Watcher = Loader.Watcher;
                 plugin.Loader = Loader;
 
                 if (!Interface.Oxide.PluginLoaded(plugin))
@@ -107,26 +123,31 @@ namespace Oxide.Plugins
             // Enqueue compilation of any plugins which depend on this plugin
             foreach (Core.Plugins.Plugin plugin in Interface.Oxide.RootPluginManager.GetPlugins())
             {
-                if (!(plugin is CSharpPlugin))
+                if (plugin is not CSharpPlugin)
                 {
                     continue;
                 }
 
-                CompilablePlugin compilablePlugin = CSharpPluginLoader.GetCompilablePlugin(Directory, plugin.Name);
+                if (plugin.Loader is not CompiledPluginLoader loader)
+                {
+                    continue;
+                }
+
+                CompilablePlugin compilablePlugin = loader.GetPlugin(Directory, plugin.Name);
                 if (!compilablePlugin.Requires.Contains(Name))
                 {
                     continue;
                 }
 
                 compilablePlugin.CompiledAssembly = null;
-                Loader.Load(compilablePlugin);
+                loader.Load(compilablePlugin);
             }
         }
 
         protected override void InitFailed(string message = null)
         {
             base.InitFailed(message);
-            if (LastGoodAssembly == null)
+            if (LastGoodAssembly == null || !LastGoodAssembly.IsBindingCurrent())
             {
                 Interface.Oxide.LogInfo("No previous version to rollback plugin: {0}", ScriptName);
                 return;
