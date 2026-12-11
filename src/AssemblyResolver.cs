@@ -17,6 +17,7 @@ internal class AssemblyResolver : IAssemblyResolver
     {
         _resolver = new DefaultAssemblyResolver();
         _resolver.AddSearchDirectory(Interface.Oxide.ExtensionDirectory);
+        _resolver.AddSearchDirectory(Interface.Oxide.UserExtensionDirectory);
         foreach (string directory in CSharpPluginLoader.ReferenceDirectories)
         {
             _resolver.AddSearchDirectory(directory);
